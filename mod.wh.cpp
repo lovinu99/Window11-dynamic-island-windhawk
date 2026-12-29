@@ -12225,7 +12225,153 @@ std::vector<HWND> g_thumbnailWindows;
 // anchor directly instead of moving XamlExplorerHostIslandWindow.
 std::atomic<bool> g_taskbarViewDllLoaded{false};
 std::atomic<bool> g_hasFlyoutFrameHook{false};
+std::atomic<bool> g_hasFlyoutContentSizeChangedHook{false};
 std::atomic<DWORD> g_updateFlyoutPositionThreadId{0};
+thread_local void* t_currentFlyoutFrame = nullptr;
+thread_local int t_inFlyoutContentSizeChanged = 0;
+
+// Preserves the vertical anchor of an open XAML thumbnail flyout across
+// content-size relayouts (e.g., closing one thumbnail in a multi-window group
+// after the pointer leaves the dock and icon magnification returns to 1.0x).
+// Taskbar UI thread only.
+struct OpenFlyoutAnchor {
+    bool valid = false;
+    void* flyoutFrame = nullptr;
+    HWND dockWnd = nullptr;
+    LONG openBaseDeltaPx = 0;
+    bool hasButton = false;
+    winrt::weak_ref<FrameworkElement> button;
+    double openButtonTopY = 0.0;
+};
+OpenFlyoutAnchor g_openFlyoutAnchor;
+
+void ResetOpenFlyoutAnchor(HWND onlyForDockWnd = nullptr) {
+    if (onlyForDockWnd && g_openFlyoutAnchor.dockWnd != onlyForDockWnd) {
+        return;
+    }
+    g_openFlyoutAnchor.valid = false;
+    g_openFlyoutAnchor.flyoutFrame = nullptr;
+    g_openFlyoutAnchor.dockWnd = nullptr;
+    g_openFlyoutAnchor.openBaseDeltaPx = 0;
+    g_openFlyoutAnchor.hasButton = false;
+    g_openFlyoutAnchor.button = nullptr;
+    g_openFlyoutAnchor.openButtonTopY = 0.0;
+}
+
+const DockState* FindDockStateForWindow(HWND dockWnd) {
+    if (!dockWnd) {
+        return nullptr;
+    }
+    if (g_dock.wnd == dockWnd) {
+        return &g_dock;
+    }
+    for (const auto& other : g_otherDocks) {
+        if (other && other->wnd == dockWnd) {
+            return other.get();
+        }
+    }
+    return nullptr;
+}
+
+bool TryMeasureDockButtonBounds(FrameworkElement const& button,
+                                winrt::Windows::Foundation::Rect* outBounds,
+                                double* outRasterScale = nullptr) {
+    try {
+        if (!button || button.Visibility() != Visibility::Visible) {
+            return false;
+        }
+        const float w = (float)button.ActualWidth();
+        const float h = (float)button.ActualHeight();
+        if (w <= 0.0f || h <= 0.0f) {
+            return false;
+        }
+        *outBounds = button.TransformToVisual(nullptr).TransformBounds(
+            {0.0f, 0.0f, w, h});
+        if (outRasterScale) {
+            if (auto xamlRoot = button.XamlRoot()) {
+                if (const double s = xamlRoot.RasterizationScale(); s > 0.0) {
+                    *outRasterScale = s;
+                }
+            }
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool FindHoveredDockButton(HWND dockWnd,
+                           POINT cursorScreen,
+                           double fallbackScale,
+                           winrt::weak_ref<FrameworkElement>* outButton,
+                           double* outButtonTopY) {
+    const DockState* state = FindDockStateForWindow(dockWnd);
+    if (!state || state->icons.empty()) {
+        return false;
+    }
+    POINT clientPt = cursorScreen;
+    if (!ScreenToClient(dockWnd, &clientPt)) {
+        return false;
+    }
+    double rasterScale = fallbackScale > 0.0 ? fallbackScale : 1.0;
+    try {
+        if (auto frame = state->frame.get()) {
+            if (auto xamlRoot = frame.XamlRoot()) {
+                if (const double s = xamlRoot.RasterizationScale(); s > 0.0) {
+                    rasterScale = s;
+                }
+            }
+        }
+    } catch (...) {
+    }
+    const double mouseX = clientPt.x / rasterScale;
+
+    auto search = [&](bool appsOnly) -> bool {
+        FrameworkElement bestHit{nullptr};
+        double bestHitDist = std::numeric_limits<double>::max();
+        double bestHitTopY = 0.0;
+        FrameworkElement bestNear{nullptr};
+        double bestNearDist = 64.0;
+        double bestNearTopY = 0.0;
+        for (const auto& icon : state->icons) {
+            if (appsOnly && !icon.app) {
+                continue;
+            }
+            auto btn = icon.button.get();
+            winrt::Windows::Foundation::Rect bounds{};
+            if (!TryMeasureDockButtonBounds(btn, &bounds)) {
+                continue;
+            }
+            const double centerX = bounds.X + bounds.Width * 0.5;
+            const double dist = std::fabs(mouseX - centerX);
+            if (mouseX >= bounds.X - 4.0 &&
+                mouseX <= bounds.X + bounds.Width + 4.0) {
+                if (dist < bestHitDist) {
+                    bestHitDist = dist;
+                    bestHit = btn;
+                    bestHitTopY = bounds.Y;
+                }
+            } else if (dist < bestNearDist) {
+                bestNearDist = dist;
+                bestNear = btn;
+                bestNearTopY = bounds.Y;
+            }
+        }
+        if (bestHit) {
+            *outButton = winrt::make_weak(bestHit);
+            *outButtonTopY = bestHitTopY;
+            return true;
+        }
+        if (bestNear) {
+            *outButton = winrt::make_weak(bestNear);
+            *outButtonTopY = bestNearTopY;
+            return true;
+        }
+        return false;
+    };
+
+    return search(true) || search(false);
+}
 
 // Whether `at` is the monitor's rectangle shifted vertically.
 bool MovedDownMonitor(const RECT& at, const RECT& monitor) {
@@ -15394,6 +15540,7 @@ void ResetDockBehavior() {
            [&] { g_renderingRevoker.revoke(); });
     StopWatchingProgressBars();
     UnwatchThumbnails();
+    ResetOpenFlyoutAnchor();
     for (auto& state : g_otherDocks) {
         DockScope scope(state->wnd);
         ResetDockOfTaskbar();
@@ -15522,6 +15669,7 @@ void ResetDockOfTaskbar() {
     g_dock.shelfRest = {};
     g_dock.shelfNow = {};
     g_dock.thumbnailAnchorTop = 0;
+    ResetOpenFlyoutAnchor(g_dock.wnd);
     g_dock.roomOpen = false;
     g_dock.background = nullptr;
     if (auto fill = g_dock.shadowFill.get(); fill && g_dock.shadowVisual) {
@@ -37431,6 +37579,7 @@ void CalendarPanel::StartEditing(const CalendarEvent* event) {
     }
     m_form = 0;
     m_formVelocity = 0;
+    g_lastTyped = NowSeconds();
     StartIslandAnimation();
     Layout();
     // (Among events that scroll: brought into view.)
@@ -39818,6 +39967,8 @@ bool CalendarPanel::OnMouseUp(POINT pt) {
             return true;
         case Part::TitleField:
             m_focus = Field::Title;
+            g_lastTyped = NowSeconds();
+            StartIslandAnimation();
             return true;
         case Part::Hour:
         case Part::Minute:
@@ -39828,6 +39979,8 @@ bool CalendarPanel::OnMouseUp(POINT pt) {
             }
             m_focus = hit.part == Part::Hour ? Field::Hour : Field::Minute;
             m_digits = 0;
+            g_lastTyped = NowSeconds();
+            StartIslandAnimation();
             return true;
         case Part::Cancel:
             StopEditing();
@@ -139595,10 +139748,33 @@ bool HookTaskbarDllSymbols() {
 using FlyoutFrame_UpdateFlyoutPosition_t = void(WINAPI*)(void* pThis);
 FlyoutFrame_UpdateFlyoutPosition_t FlyoutFrame_UpdateFlyoutPosition_Original;
 void WINAPI FlyoutFrame_UpdateFlyoutPosition_Hook(void* pThis) {
-    const DWORD prev = g_updateFlyoutPositionThreadId.exchange(
-        GetCurrentThreadId(), std::memory_order_relaxed);
+    struct ScopeGuard {
+        DWORD prevTid;
+        void* prevFrame;
+        ~ScopeGuard() {
+            t_currentFlyoutFrame = prevFrame;
+            g_updateFlyoutPositionThreadId.store(prevTid,
+                                                 std::memory_order_relaxed);
+        }
+    } guard{g_updateFlyoutPositionThreadId.exchange(GetCurrentThreadId(),
+                                                    std::memory_order_relaxed),
+            t_currentFlyoutFrame};
+    t_currentFlyoutFrame = pThis;
     FlyoutFrame_UpdateFlyoutPosition_Original(pThis);
-    g_updateFlyoutPositionThreadId.store(prev, std::memory_order_relaxed);
+}
+
+using FlyoutFrame_OnContentSizeChanged_t = void(WINAPI*)(void* pThis,
+                                                         void* sender,
+                                                         void* args);
+FlyoutFrame_OnContentSizeChanged_t FlyoutFrame_OnContentSizeChanged_Original;
+void WINAPI FlyoutFrame_OnContentSizeChanged_Hook(void* pThis,
+                                                  void* sender,
+                                                  void* args) {
+    struct ScopeGuard {
+        ~ScopeGuard() { --t_inFlyoutContentSizeChanged; }
+    } guard;
+    ++t_inFlyoutContentSizeChanged;
+    FlyoutFrame_OnContentSizeChanged_Original(pThis, sender, args);
 }
 
 using MapWindowPoints_t = decltype(&MapWindowPoints);
@@ -139620,22 +139796,75 @@ int WINAPI MapWindowPoints_Hook(HWND hWndFrom,
         const DWORD msgPos = GetMessagePos();
         cursor = {(SHORT)LOWORD(msgPos), (SHORT)HIWORD(msgPos)};
     }
-    const HMONITOR monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO info{sizeof(info)};
+    HMONITOR monitor = nullptr;
     HWND dockWnd = nullptr;
     LONG anchorTop = 0;
+    if (hWndFrom && IsWindow(hWndFrom)) {
+        const HMONITOR fromMon =
+            MonitorFromWindow(hWndFrom, MONITOR_DEFAULTTONEAREST);
+        if (FindDockThumbnailAnchor(fromMon, &dockWnd, &anchorTop)) {
+            monitor = fromMon;
+        }
+    }
+    if (!dockWnd) {
+        monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+        if (!FindDockThumbnailAnchor(monitor, &dockWnd, &anchorTop)) {
+            return ret;
+        }
+    }
+    MONITORINFO info{sizeof(info)};
     RECT taskbar{};
-    if (!GetMonitorInfo(monitor, &info) ||
-        !FindDockThumbnailAnchor(monitor, &dockWnd, &anchorTop) ||
-        !GetWindowRect(dockWnd, &taskbar)) {
+    if (!GetMonitorInfo(monitor, &info) || !GetWindowRect(dockWnd, &taskbar)) {
         return ret;
     }
     const UINT dpi = GetDpiForWindow(dockWnd);
     const LONG offsetPx = MulDiv(g_settings.dockThumbnailOffset, (int)dpi, 96);
-    const LONG targetTop = anchorTop + offsetPx;
     const LONG shownTop =
         info.rcMonitor.bottom - (taskbar.bottom - taskbar.top);
-    const LONG delta = targetTop - shownTop;
+    const LONG baseDelta = anchorTop - shownTop;
+    const bool onDockThread =
+        GetWindowThreadProcessId(dockWnd, nullptr) == GetCurrentThreadId();
+    const bool hasSizeHook =
+        g_hasFlyoutContentSizeChangedHook.load(std::memory_order_relaxed);
+    const bool preserveOpenAnchor =
+        onDockThread && g_openFlyoutAnchor.valid &&
+        g_openFlyoutAnchor.flyoutFrame == t_currentFlyoutFrame &&
+        g_openFlyoutAnchor.dockWnd == dockWnd &&
+        (t_inFlyoutContentSizeChanged > 0 ||
+         (!hasSizeHook && g_dockHovered != dockWnd &&
+          MouseOnDockOrThumbnails(dockWnd, anchorTop + offsetPx, taskbar)));
+
+    LONG delta = baseDelta + offsetPx;
+    if (preserveOpenAnchor) {
+        LONG buttonDriftPx = 0;
+        if (g_openFlyoutAnchor.hasButton) {
+            if (auto btn = g_openFlyoutAnchor.button.get()) {
+                winrt::Windows::Foundation::Rect nowBounds{};
+                double rasterScale = dpi / 96.0;
+                if (TryMeasureDockButtonBounds(btn, &nowBounds, &rasterScale)) {
+                    buttonDriftPx = (LONG)std::lround(
+                        (g_openFlyoutAnchor.openButtonTopY - nowBounds.Y) *
+                        rasterScale);
+                }
+            }
+        }
+        const LONG slideAdjust =
+            (hWndFrom == dockWnd) ? (shownTop - taskbar.top) : 0;
+        delta = g_openFlyoutAnchor.openBaseDeltaPx + offsetPx + buttonDriftPx +
+                slideAdjust;
+    } else if (onDockThread && t_currentFlyoutFrame) {
+        g_openFlyoutAnchor.valid = true;
+        g_openFlyoutAnchor.flyoutFrame = t_currentFlyoutFrame;
+        g_openFlyoutAnchor.dockWnd = dockWnd;
+        g_openFlyoutAnchor.openBaseDeltaPx = baseDelta;
+        g_openFlyoutAnchor.hasButton = FindHoveredDockButton(
+            dockWnd, cursor, dpi / 96.0, &g_openFlyoutAnchor.button,
+            &g_openFlyoutAnchor.openButtonTopY);
+        if (!g_openFlyoutAnchor.hasButton) {
+            g_openFlyoutAnchor.button = nullptr;
+            g_openFlyoutAnchor.openButtonTopY = 0.0;
+        }
+    }
     if (delta != 0) {
         lpPoints->y += delta;
     }
@@ -139658,6 +139887,12 @@ bool HookTaskbarViewDllSymbols(HMODULE module) {
             FlyoutFrame_UpdateFlyoutPosition_Hook,
             true,
         },
+        {
+            {LR"(private: void __cdecl winrt::Taskbar::implementation::FlyoutFrame::OnContentSizeChanged(struct winrt::Windows::Foundation::IInspectable const &,struct winrt::Windows::UI::Xaml::SizeChangedEventArgs const &))"},
+            &FlyoutFrame_OnContentSizeChanged_Original,
+            FlyoutFrame_OnContentSizeChanged_Hook,
+            true,
+        },
     };
     if (!HookSymbols(module, symbolHooks, ARRAYSIZE(symbolHooks))) {
         IslandLog(L"HookTaskbarViewDllSymbols failed");
@@ -139666,6 +139901,10 @@ bool HookTaskbarViewDllSymbols(HMODULE module) {
     if (FlyoutFrame_UpdateFlyoutPosition_Original) {
         g_hasFlyoutFrameHook.store(true, std::memory_order_relaxed);
         IslandLog(L"Hooked FlyoutFrame::UpdateFlyoutPosition");
+    }
+    if (FlyoutFrame_OnContentSizeChanged_Original) {
+        g_hasFlyoutContentSizeChangedHook.store(true, std::memory_order_relaxed);
+        IslandLog(L"Hooked FlyoutFrame::OnContentSizeChanged");
     }
     return true;
 }
