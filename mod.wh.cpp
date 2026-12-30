@@ -335,6 +335,7 @@ constexpr GUID kIID_IAudioMeterInformation = {
 #include <cstdio>
 #include <cwctype>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -9460,6 +9461,9 @@ struct {
     bool islandVolumeHud;
     bool islandBrightnessHud;
     bool islandTransfersPill;
+    // Scrolling the mouse wheel over the Media tab's cover art switches tracks
+    // (scroll up = next, scroll down = previous).
+    bool islandMediaCoverWheel;
 } g_settings;
 
 // The island's colors: its background, and its foreground (texts, icons and
@@ -29503,6 +29507,7 @@ class Panel {
     // Open, it glides to another place (another item's view, see
     // Island::MovePanel); it closes back into `source` then.
     void MoveTo(POINT anchor, D2D1_RECT_F source);
+    void SetStackAnchorY(LONG anchorY);
     void Close();
     bool IsOpen() const { return m_target > 0; }
     bool IsWindowed() const { return m_windowed; }
@@ -29560,7 +29565,9 @@ class Panel {
     }
     bool AnchorVisible() const { return m_anchorVisible; }
     bool AnchorDown() const { return m_anchorDown; }
+    bool AnchorUp() const { return m_anchorUp; }
     LONG AnchorBottomScreen() const { return m_anchorBottomScreen; }
+    RECT AnchorScreenRect() const { return m_anchorScreenRect; }
     // Presses on it (any button), counted: a panel opened by the mouse
     // resting on its item stays open once pressed (see Island::HoverOpen).
     unsigned Presses() const { return m_presses; }
@@ -29647,7 +29654,9 @@ class Panel {
     HWND m_prevForeground = nullptr;
     bool m_anchorVisible = false;
     bool m_anchorDown = false;
+    bool m_anchorUp = false;
     LONG m_anchorBottomScreen = 0;
+    RECT m_anchorScreenRect{};
     // Placed once (then where the user leaves it), over Mica (Windows 11
     // 22H2 on), its title bar dark (see RenderWindowed), and its DPI.
     bool m_windowPlaced = false;
@@ -30132,6 +30141,10 @@ class Panel {
     // Its middle, gliding to another place (another item, see MoveTo).
     double m_shownCenter = 0;
     double m_centerVelocity = 0;
+    // Its vertical stack anchor Y, gliding smoothly when an item above it
+    // enters or leaves the vertical overlay stack (see SetStackAnchorY).
+    double m_shownAnchorY = 0;
+    double m_anchorYVelocity = 0;
     float CenterWanted() const;
 };
 
@@ -30320,6 +30333,7 @@ void Panel::OpenWindowed(float size, PCWSTR title) {
 void Panel::Destroy() {
     if (m_anchorVisible) {
         m_anchorVisible = false;
+        m_anchorScreenRect = {};
         PublishAllI1Anchors();
     }
     OnDestroy();
@@ -30418,6 +30432,8 @@ void Panel::Open(POINT anchor,
         m_velocity = m_velocityX = 0;
         m_shownCenter = CenterWanted();
         m_centerVelocity = 0;
+        m_shownAnchorY = (double)m_anchor.y;
+        m_anchorYVelocity = 0;
         m_shownWidth = std::max((float)m_size.cx, m_minWidth);
         m_panelScroll.Reset();
         m_shownHeight = ShownHeight();
@@ -30462,6 +30478,20 @@ void Panel::MoveTo(POINT anchor, D2D1_RECT_F source) {
         m_minWidth = source.right - source.left;
     }
     // (The springs take it there, see Render.)
+    StartIslandAnimation();
+}
+
+void Panel::SetStackAnchorY(LONG anchorY) {
+    if (!m_hwnd || m_target <= 0 || m_windowed) {
+        return;
+    }
+    if (m_direction != Direction::Down && m_direction != Direction::Up) {
+        return;
+    }
+    if (m_anchor.y == anchorY) {
+        return;
+    }
+    m_anchor.y = anchorY;
     StartIslandAnimation();
 }
 
@@ -30665,6 +30695,7 @@ bool Panel::Animate(double dt) {
         m_liquid.Hide();
         if (m_anchorVisible) {
             m_anchorVisible = false;
+            m_anchorScreenRect = {};
             PublishAllI1Anchors();
         }
         return false;
@@ -30699,9 +30730,12 @@ bool Panel::Animate(double dt) {
                                           ShownHeight(), kOpenSeconds, dt);
         const bool center = SpringTowards(m_shownCenter, m_centerVelocity,
                                           CenterWanted(), kOpenSeconds, dt);
-        moving = sideways || downwards || width || height || center || contents;
+        const bool anchorY = SpringTowards(m_shownAnchorY, m_anchorYVelocity,
+                                           (double)m_anchor.y, kOpenSeconds, dt);
+        moving = sideways || downwards || width || height || center ||
+                 anchorY || contents;
         if (m_idleMotion && !sideways && !downwards && !width && !height &&
-            !center && !scrolled && !g_themeChanging) {
+            !center && !anchorY && !scrolled && !g_themeChanging) {
             const double now = NowSeconds();
             if (now - m_lastIdleFrame < m_idleFrameSeconds) {
                 return true;
@@ -30743,6 +30777,7 @@ bool Panel::Animate(double dt) {
         m_canvas.TrimBitmaps();
         if (m_anchorVisible) {
             m_anchorVisible = false;
+            m_anchorScreenRect = {};
             PublishAllI1Anchors();
         }
         if (m_fromPill) {
@@ -30814,7 +30849,8 @@ void Panel::Render() {
         (std::fabs(m_shownWidth - std::max((float)m_size.cx, m_minWidth)) >
              0.5 ||
          std::fabs(m_shownHeight - ShownHeight()) > 0.5 ||
-         std::fabs(m_shownCenter - CenterWanted()) > 0.5)) {
+         std::fabs(m_shownCenter - CenterWanted()) > 0.5 ||
+         std::fabs(m_shownAnchorY - (double)m_anchor.y) > 0.5)) {
         StartIslandAnimation();
     }
     const float width = (float)std::max(m_shownWidth, 1.0);
@@ -30835,8 +30871,8 @@ void Panel::Render() {
                               (float)m_monitorRect.top + 8,
                               std::max((float)m_monitorRect.top + 8,
                                        (float)m_monitorRect.bottom - height - 8))
-        : m_direction == Direction::Up ? (float)m_anchor.y - height
-                                       : (float)m_anchor.y;
+        : m_direction == Direction::Up ? (float)m_shownAnchorY - height
+                                       : (float)m_shownAnchorY;
     const D2D1_RECT_F panel{std::round(left), panelTop,
                             std::round(left) + width, panelTop + height};
     m_position = {(LONG)panel.left, (LONG)panel.top};
@@ -30911,9 +30947,15 @@ void Panel::Render() {
                             lerp(from.top, to.top, ty),
                             lerp(from.right, to.right, tx),
                             lerp(from.bottom, to.bottom, ty)};
-    m_anchorBottomScreen = windowPosition.y + (LONG)std::ceil(shape.bottom);
+    m_anchorScreenRect = {
+        windowPosition.x + (LONG)std::floor(shape.left),
+        windowPosition.y + (LONG)std::floor(shape.top),
+        windowPosition.x + (LONG)std::ceil(shape.right),
+        windowPosition.y + (LONG)std::ceil(shape.bottom)};
+    m_anchorBottomScreen = m_anchorScreenRect.bottom;
     m_anchorVisible = !m_windowed && (m_open > 0.001 || m_openX > 0.001);
     m_anchorDown = (m_direction == Direction::Down);
+    m_anchorUp = (m_direction == Direction::Up);
     // How far down it has stretched, which leads the contents.
     const float progress = std::clamp(ty, 0.0f, 1.0f);
     // Smooth window-level opacity: dissolves cleanly to 0 before reaching the
@@ -41718,6 +41760,9 @@ enum class IslandPref {
     NotifyClickList,
     // Missed alerts in the bell's list (islandMissedList).
     MissedList,
+    // Mouse wheel over the Media tab cover art switches tracks
+    // (islandMediaCoverWheel).
+    MediaCoverWheel,
 };
 
 struct IslandPrefInfo {
@@ -42441,6 +42486,9 @@ const IslandPrefInfo kIslandPrefs[] = {
      L"Click opens its notifications", L"O clique abre as notificações dele"},
     {IslandPref::MissedList, L"islandMissedList", 0xEA8F,
      L"Missed alerts in the bell", L"Avisos perdidos no sino"},
+    {IslandPref::MediaCoverWheel, L"islandMediaCoverWheel", 0xE893,
+     L"Scroll on cover art to switch tracks",
+     L"Rolar na capa para trocar de música"},
 };
 
 // The groups of items on the pill, which can be put in another order in the
@@ -43553,12 +43601,11 @@ constexpr int kQuickStripRowsDefault = 2;
 constexpr int kQuickStripColsMin = 1;
 constexpr int kQuickStripColsMax = 8;
 constexpr int kQuickStripColsDefault = 4;
-// Floating popup vertical offset relative to the top edge/pill (px at 100%;
-// negative moves higher, positive moves lower).
-constexpr int kHudOffsetYMin = -32;
-constexpr int kHudOffsetYMax = 80;
-constexpr int kHudOffsetYDefault = 0;
-constexpr int kHudOffsetYStep = 2;
+// Floating popup spacing from the item above it in the vertical stack (px at 100%).
+constexpr int kHudOffsetYMin = 0;
+constexpr int kHudOffsetYMax = 64;
+constexpr int kHudOffsetYDefault = 8;
+constexpr int kHudOffsetYStep = 1;
 // Floating popup lifetime in tenths of a second (e.g. 25 = 2.5 s).
 constexpr int kHudDurationMin = 5;
 constexpr int kHudDurationMax = 100;
@@ -46809,6 +46856,10 @@ class ControlPanel : public Panel {
         CarouselTabToggle,  // Default panel tab on/off (row index 0..5).
         CarouselTabUp,      // Move default panel tab up (row index 0..5).
         CarouselTabDown,    // Move default panel tab down (row index 0..5).
+        OverlayStackUp,     // Move vertical stack item up (row index 1..2).
+        OverlayStackDown,   // Move vertical stack item down (row index 1..2).
+        OverlayStackGapDec, // Decrease stack item spacing (row index 0..2).
+        OverlayStackGapInc, // Increase stack item spacing (row index 0..2).
         VizAppChip,      // An app chosen for the visualizer (VizApps).
         PetAppChip,      // An app she dances to (PetMusicApps).
         // The profiles (index: the profile's position; on another island
@@ -47084,9 +47135,6 @@ class ControlPanel : public Panel {
         }
         if (slider == kSliderPetRoom || slider == kSliderPetLineShift) {
             return !PetOnLine();
-        }
-        if (slider == kSliderDefaultPanelGap) {
-            return !g_settings.islandDefaultPanel;
         }
         if (slider == kSliderTrackMinDuration) {
             return !g_settings.islandTrackHud && !g_settings.islandSongNotice;
@@ -47744,7 +47792,9 @@ class ControlPanel : public Panel {
         // The setup assistant's text for its step (see SetupLines).
         Setup,
         // Default panel (carousel) tabs: toggle on/off and reorder.
-        CarouselTabs
+        CarouselTabs,
+        // Vertical overlay stack: order and per-item spacing.
+        OverlayStack
     };
     struct SettingEntry {
         SettingKind kind;
@@ -48383,6 +48433,15 @@ class ControlPanel : public Panel {
         D2D1_RECT_F toggle{};
     };
     std::array<CarouselTabRowRects, 7> m_carouselTabRows{};
+    struct OverlayStackRowRects {
+        D2D1_RECT_F card{};
+        D2D1_RECT_F dec{};
+        D2D1_RECT_F val{};
+        D2D1_RECT_F inc{};
+        D2D1_RECT_F up{};
+        D2D1_RECT_F down{};
+    };
+    std::array<OverlayStackRowRects, 3> m_overlayStackRows{};
     // The same for "Apps that bring the visualizer" (see VizApps).
     std::vector<D2D1_RECT_F> m_vizAppChips;
     // And for "Apps she dances to" (see PetMusicApps).
@@ -75158,19 +75217,23 @@ class IslandHud {
     }
 
     bool IsVisible() const { return m_visible; }
+    bool WantsVisible() const { return m_visible && m_wanted; }
     bool IsExpanded() const { return m_visible && m_kind == Kind::Volume && m_expanded; }
     HWND Window() const { return m_hwnd; }
+    RECT VisibleScreenRect() const { return m_visibleScreenRect; }
 
-    void SetBannerRect(const RECT& r) {
-        if (EqualRect(&m_avoidBanner, &r)) return;
-        m_avoidBanner = r;
-        if (m_visible) {
-            Render();
-        }
+    void SetStackDirection(bool stackUp) {
+        m_stackUp = stackUp;
     }
 
-    void SetAnchor(POINT anchor) {
+    void SetStackAnchor(POINT anchor, bool stackUp, bool forceRender = false) {
+        if (!forceRender &&
+            m_anchor.x == anchor.x && m_anchor.y == anchor.y &&
+            m_stackUp == stackUp) {
+            return;
+        }
         m_anchor = anchor;
+        m_stackUp = stackUp;
         if (m_visible) {
             Render();
         }
@@ -75338,6 +75401,7 @@ class IslandHud {
         }
         m_visible = false;
         m_wanted = false;
+        m_visibleScreenRect = {};
         m_open = m_openVel = 0.0;
     }
 
@@ -75365,6 +75429,7 @@ class IslandHud {
             m_open = m_openVel = 0.0;
             m_expand = m_expandVel = 0.0;
             m_visible = false;
+            m_visibleScreenRect = {};
             m_hovered = false;
             m_trackingMouse = false;
             m_dragTarget = DragTarget::None;
@@ -75828,38 +75893,19 @@ class IslandHud {
         const float curW = std::max(minPillW, contentW * (0.76f + 0.24f * t));
         const float curH = std::max(std::round(16 * s), contentH * (0.80f + 0.20f * t));
         const float cx = winSz.cx * 0.5f;
-        const float topY = pad + (1.0f - t) * std::round(-6 * s);
+        const float topY =
+            pad + (1.0f - t) * std::round(m_stackUp ? 6 * s : -6 * s);
         const D2D1_RECT_F pill{cx - curW * 0.5f, topY, cx + curW * 0.5f, topY + curH};
         const float radius = std::min(curH * 0.5f, std::round(26 * s));
 
+        const LONG gap = (LONG)std::round(
+            std::clamp(g_settings.islandHudOffsetY, kHudOffsetYMin,
+                       kHudOffsetYMax) *
+            m_baseScale);
         LONG x = m_anchor.x - winSz.cx / 2;
-        LONG y = m_anchor.y + (LONG)std::round(6 * s) +
-                 (LONG)std::round(g_settings.islandHudOffsetY * m_baseScale) -
-                 (LONG)pad;
-        // Anti-overlap: if a Banner is visible and overlaps this Popup,
-        // stack the Popup cleanly below the Banner (falling back above only if
-        // the Banner is pinned at the very bottom edge of the work area).
-        if (m_avoidBanner.right > m_avoidBanner.left &&
-            m_avoidBanner.bottom > m_avoidBanner.top) {
-            const LONG vGap = (LONG)std::round(8 * s);
-            const LONG pL = x + (LONG)std::lround(pill.left);
-            const LONG pT = y + (LONG)std::lround(pill.top);
-            const LONG pR = x + (LONG)std::lround(pill.right);
-            const LONG pB = y + (LONG)std::lround(pill.bottom);
-            const LONG pH = pB - pT;
-            const bool overlapX = (pL < m_avoidBanner.right) && (pR > m_avoidBanner.left);
-            const bool overlapY = (pT < m_avoidBanner.bottom + vGap) &&
-                                  (pB > m_avoidBanner.top - vGap);
-            if (overlapX && overlapY) {
-                const LONG belowTop = m_avoidBanner.bottom + vGap;
-                if (m_work.bottom <= m_work.top || belowTop + pH <= m_work.bottom - 4) {
-                    y = belowTop - (LONG)std::lround(pill.top);
-                } else {
-                    const LONG aboveTop = m_avoidBanner.top - vGap - pH;
-                    y = aboveTop - (LONG)std::lround(pill.top);
-                }
-            }
-        }
+        LONG y = m_stackUp
+                     ? (m_anchor.y - gap - (LONG)std::ceil(pad + curH))
+                     : (m_anchor.y + gap - (LONG)pad);
         if (m_work.right > m_work.left) {
             const LONG minY = m_work.top - (LONG)pad;
             const LONG maxY = std::max(
@@ -75867,6 +75913,11 @@ class IslandHud {
             x = std::clamp(x, m_work.left + 4, std::max(m_work.left + 4, m_work.right - winSz.cx - 4));
             y = std::clamp(y, minY, maxY);
         }
+        m_visibleScreenRect = {
+            x + (LONG)std::floor(pill.left),
+            y + (LONG)std::floor(pill.top),
+            x + (LONG)std::ceil(pill.right),
+            y + (LONG)std::ceil(pill.bottom)};
 
         if (!m_canvas.Begin(winSz)) return;
         ID2D1RenderTarget* target = m_canvas.target.get();
@@ -76062,7 +76113,8 @@ class IslandHud {
     winrt::com_ptr<IDWriteFactory> m_dwrite;
     winrt::com_ptr<IDWriteTextFormat> m_iconFmt, m_smallIconFmt, m_titleFmt, m_subFmt, m_secFmt, m_valFmt;
     float m_scale = 1.0f, m_baseScale = 1.0f, m_fmtScale = 0.0f;
-    RECT m_avoidBanner{};
+    bool m_stackUp = false;
+    RECT m_visibleScreenRect{};
     Kind m_kind = Kind::None;
     bool m_visible = false, m_wanted = false, m_muted = false, m_artLoading = false;
     bool m_expanded = false, m_hovered = false, m_trackingMouse = false;
@@ -76247,6 +76299,103 @@ inline bool MoveCarouselTab(int rowIdx, int delta) {
     }
     std::swap(g_carouselTabOrder[rowIdx], g_carouselTabOrder[target]);
     SaveCarouselTabsConfig();
+    return true;
+}
+
+// Vertical overlay stack order & per-item spacing configuration.
+// Row 0 in UI is always Island (anchored to screen edge by islandGap).
+// Rows 1..2 are g_overlayStackOrder[0..1]: Dashboard/Panels (0) and Popups HUD (1).
+constexpr int kOverlayStackSlots = 2;
+constexpr int kOverlayStackRows = 3;
+constexpr int kStackSlotDashboard = 0;
+constexpr int kStackSlotPopup = 1;
+std::array<int, kOverlayStackSlots> g_overlayStackOrder = {
+    kStackSlotDashboard, kStackSlotPopup};
+
+void NotifyOverlayStackChanged();
+
+inline bool OverlayStackPopupBeforePanel() {
+    return g_overlayStackOrder[0] == kStackSlotPopup;
+}
+
+inline PCWSTR OverlayStackRowName(int rowIdx, bool english) {
+    if (rowIdx == 0) {
+        return english ? L"Island (edge)" : L"Ilha (borda)";
+    }
+    const int slotId =
+        g_overlayStackOrder[std::clamp(rowIdx - 1, 0, kOverlayStackSlots - 1)];
+    if (slotId == kStackSlotDashboard) {
+        return english ? L"Dashboard & Panels" : L"Dashboard e pain\u00E9is";
+    }
+    return L"Popups (HUD)";
+}
+
+inline WCHAR OverlayStackRowGlyph(int rowIdx) {
+    if (rowIdx == 0) return 0xE7F4;
+    const int slotId =
+        g_overlayStackOrder[std::clamp(rowIdx - 1, 0, kOverlayStackSlots - 1)];
+    return slotId == kStackSlotDashboard ? 0xE8A9 : 0xE7E7;
+}
+
+inline int OverlayStackRowSlider(int rowIdx) {
+    if (rowIdx == 0) return 1;  // islandGap (edge distance)
+    const int slotId =
+        g_overlayStackOrder[std::clamp(rowIdx - 1, 0, kOverlayStackSlots - 1)];
+    return slotId == kStackSlotDashboard ? kSliderDefaultPanelGap
+                                         : kSliderHudOffsetY;
+}
+
+inline void LoadOverlayStackConfig() {
+    const int ver = Wh_GetIntValue(L"islandOverlayStackVer", 0);
+    if (ver < 1) {
+        // One-time migration from legacy islandHudOffsetY (0 = 8px gap, -32..80)
+        // to explicit vertical stack spacing (0..64px, default 8px).
+        const int legacy = Wh_GetIntValue(L"islandHudOffsetY", 0);
+        const int migrated =
+            std::clamp(legacy + 8, kHudOffsetYMin, kHudOffsetYMax);
+        g_settings.islandHudOffsetY = migrated;
+        Wh_SetIntValue(L"islandHudOffsetY", migrated);
+        Wh_SetIntValue(L"islandOverlayStackVer", 1);
+    }
+    WCHAR buf[16] = L"";
+    Wh_GetStringValue(L"islandOverlayStackOrder", buf, ARRAYSIZE(buf));
+    std::array<int, kOverlayStackSlots> parsed{};
+    bool seen[kOverlayStackSlots]{};
+    int n = 0;
+    for (size_t i = 0; buf[i] && n < kOverlayStackSlots; ++i) {
+        if (buf[i] >= L'0' && buf[i] < L'0' + kOverlayStackSlots) {
+            const int id = buf[i] - L'0';
+            if (!seen[id]) {
+                seen[id] = true;
+                parsed[n++] = id;
+            }
+        }
+    }
+    for (int id = 0; id < kOverlayStackSlots && n < kOverlayStackSlots; ++id) {
+        if (!seen[id]) parsed[n++] = id;
+    }
+    g_overlayStackOrder = parsed;
+}
+
+inline void SaveOverlayStackConfig() {
+    Wh_SetIntValue(L"islandOverlayStackVer", 1);
+    WCHAR buf[kOverlayStackSlots + 1]{};
+    for (int i = 0; i < kOverlayStackSlots; ++i) {
+        buf[i] = (WCHAR)(L'0' + std::clamp(g_overlayStackOrder[i], 0,
+                                           kOverlayStackSlots - 1));
+    }
+    Wh_SetStringValue(L"islandOverlayStackOrder", buf);
+    NotifyOverlayStackChanged();
+}
+
+inline bool MoveOverlayStackItem(int reorderIdx, int delta) {
+    const int target = reorderIdx + delta;
+    if (reorderIdx < 0 || reorderIdx >= kOverlayStackSlots ||
+        target < 0 || target >= kOverlayStackSlots) {
+        return false;
+    }
+    std::swap(g_overlayStackOrder[reorderIdx], g_overlayStackOrder[target]);
+    SaveOverlayStackConfig();
     return true;
 }
 
@@ -77657,6 +77806,8 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
         m_tabRefreshPending = false;
         m_wheelAccum = 0;
         m_wheelLastAt = 0.0;
+        m_artWheelAccum = 0;
+        m_artWheelAt = 0.0;
         m_tabLastDrawn = m_marqueeStart;
         RefreshTabData(m_activeTab, false);
         m_notifiedTab = m_activeTab;
@@ -77680,6 +77831,7 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
         m_tabAnimating = false;
         m_tabRefreshPending = false;
         m_wheelAccum = 0;
+        m_artWheelAccum = 0;
         if (m_tabPersistDirty) {
             m_tabPersistDirty = false;
             Wh_SetIntValue(L"i1CarouselTab", m_activeTab);
@@ -78245,6 +78397,41 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
     bool OnWheel(int delta) override {
         if (delta == 0) return false;
         const double now = NowSeconds();
+        // Scroll over the cover art on the Media tab switches tracks
+        // (scroll up = next, scroll down = previous) when enabled in settings.
+        if (g_settings.islandMediaCoverWheel && m_activeTab == kTabMedia &&
+            !m_tabAnimating && m_snap.present &&
+            (now - m_lastWheelStepAt >= 0.35)) {
+            bool overArt = m_hoverArt;
+            if (!overArt && m_hwnd) {
+                POINT pt{};
+                if (GetCursorPos(&pt) && ScreenToClient(m_hwnd, &pt)) {
+                    overArt = HitMediaArt((float)pt.x, (float)pt.y);
+                }
+            }
+            if (overArt) {
+                if (now - m_artWheelAt > kMediaWheelSeconds ||
+                    (m_artWheelAccum > 0 && delta < 0) ||
+                    (m_artWheelAccum < 0 && delta > 0)) {
+                    m_artWheelAccum = 0;
+                }
+                m_artWheelAt = now;
+                m_artWheelAccum += delta;
+                if (std::abs(m_artWheelAccum) >= WHEEL_DELTA &&
+                    now - m_artWheelSkippedAt >= kMediaWheelSeconds) {
+                    const bool goNext = m_artWheelAccum > 0;
+                    m_skipDir = goNext ? 1 : -1;
+                    SendMediaCommand(goNext ? MediaCommand::Next
+                                            : MediaCommand::Previous);
+                    m_artWheelSkippedAt = now;
+                    m_artWheelAccum = 0;
+                    m_wheelAccum = 0;
+                } else if (std::abs(m_artWheelAccum) >= WHEEL_DELTA) {
+                    m_artWheelAccum = 0;
+                }
+                return true;
+            }
+        }
         if (now - m_wheelLastAt > 0.25 ||
             (m_wheelAccum > 0 && delta < 0) ||
             (m_wheelAccum < 0 && delta > 0)) {
@@ -78757,21 +78944,11 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
             target->DrawText(&note, 1, m_bigIconFmt.get(), drawArtRect, brush, tOpts);
         }
 
-        // Subtle hover ring + press tint over the cover (click-to-open-source feedback).
-        {
-            if (m_hoverArt) {
-                brush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f,
-                                             g_theme.light ? 0.35f : 0.55f));
-                ID2D1StrokeStyle* rs = EnsureRoundStroke(target);
-                const float stroke = std::max(1.2f, 1.4f * s);
-                target->DrawRoundedRectangle(D2D1::RoundedRect(drawArtRect, drawArtR, drawArtR),
-                                             brush, stroke, rs);
-            }
-            if (m_pressedArt) {
-                brush->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f,
-                                             g_theme.light ? 0.18f : 0.10f));
-                target->FillRoundedRectangle(D2D1::RoundedRect(drawArtRect, drawArtR, drawArtR), brush);
-            }
+        // Subtle press tint over the cover (click-to-open-source feedback).
+        if (m_pressedArt) {
+            brush->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f,
+                                         g_theme.light ? 0.18f : 0.10f));
+            target->FillRoundedRectangle(D2D1::RoundedRect(drawArtRect, drawArtR, drawArtR), brush);
         }
 
         // Gentle horizontal settle for title & artist on track switch (never drops to 0 opacity).
@@ -81244,6 +81421,8 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
     int m_hoverBtn = -1, m_pressedBtn = -1;
     bool m_hoverArt = false, m_pressedArt = false;
     float m_artHover = 0.0f;
+    int m_artWheelAccum = 0;
+    double m_artWheelAt = 0.0, m_artWheelSkippedAt = -10.0;
     float m_btnPress[3]{};
     D2D1_RECT_F m_artRect{}, m_titleRect{}, m_artistRect{}, m_albumRect{}, m_sourceRect{};
     D2D1_RECT_F m_elRect{}, m_remRect{}, m_barRect{}, m_scrubHitRect{};
@@ -86525,15 +86704,16 @@ class Island final : public DropTarget::Receiver {
         m_settingsWindow.Reformat();
     }
     void UpdateDefaultPanelGap() {
-        if (m_mediaPanel.IsOpen()) {
-            MovePanel(m_mediaPanel, IslandItem::None);
-            m_mediaPanel.Render();
-        }
+        SyncVerticalOverlayStack(true);
     }
     void UpdateDefaultPanelSize() {
         if (m_mediaPanel.IsOpen()) {
             m_mediaPanel.Rescale(PanelScaleFor(m_mediaPanel));
         }
+        SyncVerticalOverlayStack(true);
+    }
+    void OnOverlayStackChanged() {
+        SyncVerticalOverlayStack(true);
     }
     void OnDefaultPanelStayOpenChanged() {
         if (g_settings.islandDefaultPanel &&
@@ -86555,9 +86735,7 @@ class Island final : public DropTarget::Receiver {
         m_mediaPanel.OnQuickStripGridChanged();
     }
     void RefreshHudPosition() {
-        if (m_hud.IsVisible()) {
-            m_hud.SetAnchor(HudAnchorPoint());
-        }
+        SyncVerticalOverlayStack(true);
     }
 
    private:
@@ -87592,19 +87770,193 @@ class Island final : public DropTarget::Receiver {
         return !outId->empty();
     }
 
-    POINT HudAnchorPoint() {
-        m_hud.SetBannerRect(ActiveBannerScreenRect());
+    struct HudStackSlot {
+        POINT anchor{};
+        bool stackUp = false;
+    };
+
+    LONG PanelStackGapScaled() const {
+        return (LONG)std::lround(
+            std::clamp(g_settings.islandDefaultPanelGap, kDefaultPanelGapMin,
+                       kDefaultPanelGapMax) *
+            m_scale);
+    }
+
+    // Computes base column center (cx), direction (stackUp), and edge Y after
+    // Slot 0 (Island pill/bar + morphed banner) and any Placed Banner in column.
+    bool ComputeBaseStackEdge(LONG* outCx,
+                              LONG* outEdgeY,
+                              bool* outStackUp,
+                              LONG* outColHalf) const {
         const RECT work = HudWorkArea();
-        const LONG workCx = (work.right > work.left)
-                                ? ((work.left + work.right) / 2)
-                                : (m_position.x + (LONG)std::lround((m_pill.left + m_pill.right) * 0.5f));
-        if (m_minimized || !m_visible || m_pill.right <= m_pill.left) {
-            const LONG top = (work.bottom > work.top ? work.top : 0) + (LONG)std::lround(12 * m_scale);
-            return {workCx, top};
+        const bool islandShown = !m_minimized && m_visible && !m_away &&
+                                 !m_vertical && (m_pill.right > m_pill.left);
+        const bool stackUp = islandShown && !m_bar && AtBottom();
+        const LONG workCx =
+            (work.right > work.left)
+                ? ((work.left + work.right) / 2)
+                : (m_position.x +
+                   (LONG)std::lround((m_pill.left + m_pill.right) * 0.5f));
+        const LONG cx =
+            islandShown
+                ? (m_position.x +
+                   (LONG)std::lround((m_pill.left + m_pill.right) * 0.5f))
+                : workCx;
+        const LONG colHalf = (LONG)std::lround(160 * m_scale);
+        const LONG workMidY =
+            (work.bottom > work.top) ? ((work.top + work.bottom) / 2) : 0;
+
+        RECT items[8]{};
+        size_t count = 0;
+        auto pushItem = [&](const RECT& r) {
+            if (count < std::size(items) && r.right > r.left &&
+                r.bottom > r.top) {
+                items[count++] = r;
+            }
+        };
+
+        // Slot 0: Island pill/bar (already includes non-placed morphed banner).
+        if (islandShown) {
+            RECT islandRect = m_anchorPillScreenRect;
+            if (islandRect.right <= islandRect.left ||
+                islandRect.bottom <= islandRect.top) {
+                islandRect = {
+                    m_position.x + (LONG)std::floor(m_pill.left),
+                    m_position.y + (LONG)std::floor(m_pill.top),
+                    m_position.x + (LONG)std::ceil(m_pill.right),
+                    m_position.y + (LONG)std::ceil(m_pill.bottom)};
+            }
+            if (m_bar && m_barHidden && BannerMorph() <= 0.01f) {
+                islandRect.bottom =
+                    m_position.y + (LONG)std::ceil(BarShapeBottom());
+            }
+            pushItem(islandRect);
         }
-        const LONG cx = m_position.x + (LONG)std::lround((m_pill.left + m_pill.right) * 0.5f);
-        const LONG bottom = m_position.y + (LONG)std::lround(m_pill.bottom);
-        return {cx, bottom};
+
+        // Placed notification banner when occupying the same column.
+        if (m_bannerAmount > 0.01 && !m_away && BannerPlaced()) {
+            const D2D1_RECT_F br = BannerRect();
+            if (br.right > br.left && br.bottom > br.top) {
+                const RECT bRect{
+                    m_position.x + (LONG)std::floor(br.left),
+                    m_position.y + (LONG)std::floor(br.top),
+                    m_position.x + (LONG)std::ceil(br.right),
+                    m_position.y + (LONG)std::ceil(br.bottom)};
+                const bool inColumn =
+                    (bRect.left < cx + colHalf) && (bRect.right > cx - colHalf);
+                const bool sameHalf =
+                    (work.bottom <= work.top) ||
+                    (stackUp ? (bRect.bottom > workMidY)
+                             : (bRect.top < workMidY));
+                if (inColumn && sameHalf) {
+                    pushItem(bRect);
+                }
+            }
+        }
+
+        LONG edgeY;
+        if (count == 0) {
+            edgeY = stackUp ? ((work.bottom > work.top ? work.bottom : 0) -
+                               (LONG)std::lround(12 * m_scale))
+                            : ((work.bottom > work.top ? work.top : 0) +
+                               (LONG)std::lround(12 * m_scale));
+        } else {
+            edgeY = stackUp ? items[0].top : items[0].bottom;
+            for (size_t i = 1; i < count; ++i) {
+                edgeY = stackUp ? std::min(edgeY, items[i].top)
+                                : std::max(edgeY, items[i].bottom);
+            }
+        }
+        *outCx = cx;
+        *outEdgeY = edgeY;
+        *outStackUp = stackUp;
+        *outColHalf = colHalf;
+        return islandShown;
+    }
+
+    // Walks the user-configured vertical overlay stack (Island -> g_overlayStackOrder)
+    // in a single pass, updating both open Panel(s) and IslandHud cleanly.
+    void SyncVerticalOverlayStack(bool forceHudRender = false) {
+        LONG cx = 0;
+        LONG cursorY = 0;
+        bool stackUp = false;
+        LONG colHalf = 0;
+        const bool islandShown =
+            ComputeBaseStackEdge(&cx, &cursorY, &stackUp, &colHalf);
+        const LONG panelGap = PanelStackGapScaled();
+
+        for (int slotId : g_overlayStackOrder) {
+            if (slotId == kStackSlotDashboard) {
+                const LONG targetPanelY =
+                    stackUp ? (cursorY - panelGap) : (cursorY + panelGap);
+                for (Panel* p : Panels()) {
+                    if (!p || p->IsWindowed()) continue;
+                    if (islandShown && p->IsOpen()) {
+                        const RECT pr = p->AnchorScreenRect();
+                        const bool inCol =
+                            (p == &m_mediaPanel) || !m_bar ||
+                            (pr.right <= pr.left) ||
+                            (pr.left < cx + colHalf && pr.right > cx - colHalf);
+                        if (inCol) {
+                            p->SetStackAnchorY(targetPanelY);
+                        }
+                    }
+                    if (!p->AnchorVisible()) continue;
+                    if (stackUp ? !p->AnchorUp() : !p->AnchorDown()) continue;
+                    const RECT pr = p->AnchorScreenRect();
+                    if (pr.right <= pr.left || pr.bottom <= pr.top) continue;
+                    if (pr.left < cx + colHalf && pr.right > cx - colHalf) {
+                        cursorY = stackUp ? std::min(cursorY, pr.top)
+                                          : std::max(cursorY, pr.bottom);
+                    }
+                }
+            } else if (slotId == kStackSlotPopup) {
+                if (m_hud.IsVisible()) {
+                    m_hud.SetStackAnchor({cx, cursorY}, stackUp, forceHudRender);
+                    if (m_hud.WantsVisible()) {
+                        const RECT hr = m_hud.VisibleScreenRect();
+                        if (hr.right > hr.left && hr.bottom > hr.top) {
+                            cursorY = stackUp ? std::min(cursorY, hr.top)
+                                              : std::max(cursorY, hr.bottom);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Computes Popup (IslandHud) slot position along g_overlayStackOrder.
+    HudStackSlot ComputeHudStackSlot() const {
+        LONG cx = 0;
+        LONG cursorY = 0;
+        bool stackUp = false;
+        LONG colHalf = 0;
+        ComputeBaseStackEdge(&cx, &cursorY, &stackUp, &colHalf);
+
+        for (int slotId : g_overlayStackOrder) {
+            if (slotId == kStackSlotPopup) {
+                break;
+            }
+            if (slotId == kStackSlotDashboard) {
+                for (const Panel* p : Panels()) {
+                    if (!p || !p->AnchorVisible()) continue;
+                    if (stackUp ? !p->AnchorUp() : !p->AnchorDown()) continue;
+                    const RECT pr = p->AnchorScreenRect();
+                    if (pr.right <= pr.left || pr.bottom <= pr.top) continue;
+                    if (pr.left < cx + colHalf && pr.right > cx - colHalf) {
+                        cursorY = stackUp ? std::min(cursorY, pr.top)
+                                          : std::max(cursorY, pr.bottom);
+                    }
+                }
+            }
+        }
+        return {{cx, cursorY}, stackUp};
+    }
+
+    POINT HudAnchorPoint() {
+        const HudStackSlot slot = ComputeHudStackSlot();
+        m_hud.SetStackDirection(slot.stackUp);
+        return slot.anchor;
     }
 
     RECT HudWorkArea() const {
@@ -87613,32 +87965,6 @@ class Island final : public DropTarget::Receiver {
             return mi.rcWork;
         }
         return {};
-    }
-
-    RECT ActiveBannerScreenRect() const {
-        RECT res{};
-        if (m_bannerAmount > 0.01 && !m_away) {
-            const D2D1_RECT_F br = BannerRect();
-            if (br.right > br.left && br.bottom > br.top) {
-                res = {m_position.x + (LONG)std::lround(br.left),
-                       m_position.y + (LONG)std::lround(br.top),
-                       m_position.x + (LONG)std::lround(br.right),
-                       m_position.y + (LONG)std::lround(br.bottom)};
-            }
-        }
-        if (m_mediaPanel.IsOpen()) {
-            RECT pr{};
-            if (HWND pw = m_mediaPanel.Window();
-                pw && GetWindowRect(pw, &pr) &&
-                pr.right > pr.left && pr.bottom > pr.top) {
-                if (res.right > res.left && res.bottom > res.top) {
-                    UnionRect(&res, &res, &pr);
-                } else {
-                    res = pr;
-                }
-            }
-        }
-        return res;
     }
 
     void RegisterI1Hotkeys() {
@@ -92631,6 +92957,9 @@ float ControlPanel::SettingHeight(const SettingEntry& entry,
         case SettingKind::CarouselTabs:
             return SettingNameHeight(entry, width) +
                    std::round((6 + kCarouselTabs * 44) * s);
+        case SettingKind::OverlayStack:
+            return SettingNameHeight(entry, width) +
+                   std::round((6 + kOverlayStackRows * 44) * s);
         case SettingKind::LyricsApps: {
             // Its name over its cards, one or two on a line (one line saying
             // there's none yet).
@@ -92719,9 +93048,9 @@ constexpr SliderText kSliderTexts[kIslandSliderCount] = {
     // 0
     {L"Size", L"Tamanho", L"%", L" Size bigger smaller Tamanho maior menor"},
     // 1
-    {L"Edge distance", L"Distância da borda", L" px",
-     L" Distance from the edges gap margin room space "
-     L"Distância das bordas espaço margem"},
+    {L"Island edge distance", L"Dist\u00E2ncia da borda da ilha", L" px",
+     L" Distance from the edges gap margin room space first item island "
+     L"Dist\u00E2ncia das bordas espa\u00E7o margem"},
     // 2
     {L"Speed", L"Velocidade", L"%",
      L" Animation speed faster slower Velocidade das "
@@ -92856,13 +93185,13 @@ constexpr SliderText kSliderTexts[kIslandSliderCount] = {
      L" Faísca pet line height position lower higher down up edge glow "
      L"Bichinho linha altura posição descer subir borda brilho"},
     // 32 (kSliderDefaultPanelGap)
-    {L"Distance below top anchor", L"Distância abaixo da âncora", L" px",
-     L" Dashboard default panel distance below top anchor offset gap margin pixel px "
-     L"Dashboard painel padrão distância abaixo âncora topo margem"},
+    {L"Dashboard stack spacing", L"Espa\u00E7amento do dashboard", L" px",
+     L" Dashboard default panel distance below top anchor offset gap margin space stack pixel px "
+     L"Dashboard painel padr\u00E3o dist\u00E2ncia espa\u00E7amento pilha margem"},
     // 33 (kSliderHudOffsetY)
-    {L"Popup vertical offset", L"Posição vertical do popup", L" px",
-     L" Popup vertical offset height position higher lower edge border top "
-     L"Posição vertical popup altura borda topo margem"},
+    {L"Popup stack spacing", L"Espa\u00E7amento do popup", L" px",
+     L" Popup vertical offset spacing gap height position stack pixel px "
+     L"Espa\u00E7amento vertical popup pilha margem"},
     // 34 (kSliderHudDuration)
     {L"Popup duration", L"Duração do popup", L"",
      L" Popup duration time seconds stay visible hide dismiss "
@@ -93091,6 +93420,9 @@ std::wstring ControlPanel::SettingName(const SettingEntry& entry,
                        : Tr(L"Place");
         case SettingKind::CarouselTabs:
             return Tr(L"Dashboard tabs");
+        case SettingKind::OverlayStack:
+            return Tr(L"Vertical stack order & spacing",
+                      L"Ordem e espa\u00E7amento vertical");
         case SettingKind::NotifyRules:
             return Tr(L"Rules per app");
         case SettingKind::LyricsApps:
@@ -93379,6 +93711,9 @@ std::wstring ControlPanel::SettingDescription(const SettingEntry& entry,
         {SettingKind::CarouselTabs, 0,
          L"Enable or disable tabs and reorder them with the up/down arrows (at least one tab stays on)",
          L"Ative ou desative as abas e reordene com as setas (pelo menos uma aba fica ativa)"},
+        {SettingKind::OverlayStack, 0,
+         L"Reorder vertical overlay items (Dashboard / Popups) with the arrows and set each item's spacing (Island stays anchored to the screen edge)",
+         L"Reordene os itens verticais (Dashboard / Popups) com as setas e ajuste o espa\u00E7amento de cada item (a ilha fica ancorada na borda)"},
         {SettingKind::LyricsApps, 0,
          L"The apps seen playing; a click turns one's lyrics off, and "
          L"nothing of its songs is sent to lrclib.net",
@@ -94001,17 +94336,14 @@ std::wstring ControlPanel::SettingDescription(const SettingEntry& entry,
          L"O quanto ela fica longe da borda da tela com a ilha escondida, "
          L"para ela e o brilho caberem na tela"},
         {SettingKind::Size, kSliderDefaultPanelGap,
-         L"How many pixels below the top anchor (pill) the dashboard opens",
-         L"Quantos pixels abaixo da âncora superior (pílula) o dashboard "
-         L"abre"},
+         L"Space (px) between the item above and the dashboard / open panel in the vertical stack",
+         L"Espa\u00E7o (px) entre o item acima e o dashboard / painel aberto na pilha vertical"},
         {SettingKind::Size, kSliderDefaultPanelSize,
          L"Scales the dashboard panel and its tabs smaller or larger",
          L"Aumenta ou diminui o tamanho do dashboard e das suas abas"},
         {SettingKind::Size, kSliderHudOffsetY,
-         L"Moves popups higher (negative) or lower (positive) relative to the "
-         L"top edge or pill",
-         L"Move os popups mais para cima (negativo) ou para baixo (positivo) "
-         L"em relação à borda ou pílula"},
+         L"Space (px) between the item above and floating popups in the vertical stack",
+         L"Espa\u00E7o (px) entre o item acima e os popups flutuantes na pilha vertical"},
         {SettingKind::Size, kSliderHudDuration,
          L"How long floating popups stay visible before hiding",
          L"Quanto tempo os popups flutuantes ficam visíveis antes de sumir"},
@@ -94655,6 +94987,12 @@ std::wstring ControlPanel::SettingDescription(const SettingEntry& entry,
          L"Mostra no fim do painel da música as duas chaves dos botões e da "
          L"capa e título na pílula. Elas continuam nestas configurações de "
          L"qualquer jeito"},
+        {SettingKind::Pref, (int)IslandPref::MediaCoverWheel,
+         L"Scrolling the mouse wheel while hovering over the album cover in "
+         L"the Media tab switches tracks (scroll up for next, scroll down "
+         L"for previous)",
+         L"Rolar a roda do mouse sobre a capa do álbum na aba de mídia troca "
+         L"de música (para cima avança, para baixo volta)"},
         {SettingKind::Pref, (int)IslandPref::TimerFill,
          L"While a timer or Pomodoro counts down, the pill fills with color "
          L"until it ends (orange, green on a break, fainter when paused) and "
@@ -95290,6 +95628,9 @@ std::wstring ControlPanel::SettingDescription(const SettingEntry& entry,
         {SettingKind::Pref, (int)IslandPref::MediaPanelPillSwitches,
          L"The buttons and cover switches at the panel's end",
          L"As chaves de botões e capa no fim do painel"},
+        {SettingKind::Pref, (int)IslandPref::MediaCoverWheel,
+         L"Up = next track, down = previous",
+         L"Para cima = próxima, para baixo = anterior"},
         {SettingKind::Size, 18,
          L"How much the bars move with the sound",
          L"O quanto as barras se mexem com o som"},
@@ -95772,6 +96113,11 @@ std::wstring ControlPanel::SettingText(const SettingEntry& entry) const {
                     L"transfers hardware file tray clipboard bluetooth "
                     L"quickstrip launcher routine actions "
                     L"Dashboard painel padrao abas ordem";
+            break;
+        case SettingKind::OverlayStack:
+            text += L" Vertical stack order reorder spacing gap space edge "
+                    L"island dashboard panel popup hud position layout "
+                    L"Ordem vertical pilha espacamento margem borda";
             break;
         case SettingKind::NotifyRules:
             text += L" Notification rules per app silent hidden priority "
@@ -96309,6 +96655,7 @@ void ControlPanel::LayoutSettings() {
             {(int)SettingKind::Place, 0, kSectionPlace},
             {(int)SettingKind::AppPlaces, 0, kSectionPlace},
             {(int)SettingKind::Size, 1, kSectionPlace},
+            {(int)SettingKind::OverlayStack, 0, kSectionPlace},
             {(int)SettingKind::Label, 0, kSectionHide},
             {(int)SettingKind::Pref, (int)IslandPref::AutoHide, kSectionHide},
             {(int)SettingKind::Pref, (int)IslandPref::BarAutoHide,
@@ -96612,6 +96959,8 @@ void ControlPanel::LayoutSettings() {
              kSectionMedia},
             {(int)SettingKind::Pref, (int)IslandPref::MediaWheelReverse,
              kSectionMedia},
+            {(int)SettingKind::Pref, (int)IslandPref::MediaCoverWheel,
+             kSectionMedia},
             {(int)SettingKind::Pref, (int)IslandPref::VlcTitle, kSectionMedia},
             {(int)SettingKind::Choice, kChoiceMediaStyle, kSectionMedia},
             {(int)SettingKind::Pref, (int)IslandPref::MediaTotalTime,
@@ -96850,6 +97199,7 @@ void ControlPanel::PlaceSettingParts(SettingEntry& entry,
                        entry.kind == SettingKind::LyricsApps ||
                        entry.kind == SettingKind::NotifyRules ||
                        entry.kind == SettingKind::CarouselTabs ||
+                       entry.kind == SettingKind::OverlayStack ||
                        entry.kind == SettingKind::PetSounds ||
                        entry.kind == SettingKind::Icons;
     entry.head = under ? SettingNameHeight(entry, column) : 0;
@@ -97000,6 +97350,45 @@ void ControlPanel::PlaceSettingParts(SettingEntry& entry,
                                      down.left - btnGap,
                                      down.bottom};
                 m_carouselTabRows[i] = {card, up, down, toggle};
+            }
+            break;
+        }
+        case SettingKind::OverlayStack: {
+            const float rowH = std::round(38 * s);
+            const float gap = std::round(6 * s);
+            const float left = rect.left + std::round(4 * s);
+            const float right = rect.right - std::round(4 * s);
+            const float inset = std::round(10 * s);
+            const float btnSz = std::round(24 * s);
+            const float btnGap = std::round(4 * s);
+            const float stepSz = std::round(22 * s);
+            const float valW = std::round(38 * s);
+            const float stepGap = std::round(2 * s);
+            for (int i = 0; i < kOverlayStackRows; ++i) {
+                const float top = controlTop + (rowH + gap) * (float)i;
+                const D2D1_RECT_F card{left, top, right, top + rowH};
+                const float mid = std::round((card.top + card.bottom) * 0.5f);
+                const D2D1_RECT_F down{card.right - inset - btnSz,
+                                       std::round(mid - btnSz * 0.5f),
+                                       card.right - inset,
+                                       std::round(mid - btnSz * 0.5f) + btnSz};
+                const D2D1_RECT_F up{down.left - btnGap - btnSz,
+                                     down.top,
+                                     down.left - btnGap,
+                                     down.bottom};
+                const D2D1_RECT_F inc{up.left - inset - stepSz,
+                                      std::round(mid - stepSz * 0.5f),
+                                      up.left - inset,
+                                      std::round(mid - stepSz * 0.5f) + stepSz};
+                const D2D1_RECT_F val{inc.left - stepGap - valW,
+                                      card.top,
+                                      inc.left - stepGap,
+                                      card.bottom};
+                const D2D1_RECT_F dec{val.left - stepGap - stepSz,
+                                      inc.top,
+                                      val.left - stepGap,
+                                      inc.bottom};
+                m_overlayStackRows[i] = {card, dec, val, inc, up, down};
             }
             break;
         }
@@ -98027,6 +98416,23 @@ ControlPanel::Hit ControlPanel::HitTest(POINT pt) const {
                         if (PointInRect(list, r.toggle) ||
                             PointInRect(list, r.card)) {
                             return {Part::CarouselTabToggle, i};
+                        }
+                    }
+                    break;
+                case SettingKind::OverlayStack:
+                    for (int i = 0; i < kOverlayStackRows; ++i) {
+                        const auto& r = m_overlayStackRows[i];
+                        if (i > 0 && PointInRect(list, r.up)) {
+                            return {Part::OverlayStackUp, i};
+                        }
+                        if (i > 0 && PointInRect(list, r.down)) {
+                            return {Part::OverlayStackDown, i};
+                        }
+                        if (PointInRect(list, r.dec)) {
+                            return {Part::OverlayStackGapDec, i};
+                        }
+                        if (PointInRect(list, r.inc)) {
+                            return {Part::OverlayStackGapInc, i};
                         }
                     }
                     break;
@@ -100882,8 +101288,6 @@ std::wstring ControlPanel::DisabledReason(int index) {
             case kSliderPetLineShift:
                 return needs(g_settings.islandPet ? IslandPref::PetLine
                                                   : IslandPref::Pet);
-            case kSliderDefaultPanelGap:
-                return needs(IslandPref::DefaultPanel);
             case kSliderTrackMinDuration:
                 return needsEither(IslandPref::TrackHud,
                                    IslandPref::SongNotice);
@@ -101179,8 +101583,6 @@ ControlPanel::SettingTarget ControlPanel::DisabledTarget(int index) {
             case kSliderPetLineShift:
                 return pref(g_settings.islandPet ? IslandPref::PetLine
                                                  : IslandPref::Pet);
-            case kSliderDefaultPanelGap:
-                return pref(IslandPref::DefaultPanel);
             case kSliderTrackMinDuration:
                 return pref(IslandPref::TrackHud);
             case kSliderViceSpeed:
@@ -103499,6 +103901,99 @@ void ControlPanel::DrawSettingEntry(ID2D1RenderTarget* target,
                     DrawInsetEdge(target, r.toggle,
                                   (r.toggle.bottom - r.toggle.top) * 0.5f,
                                   brush, 1.0f);
+                }
+                if (layer) {
+                    target->PopLayer();
+                }
+            }
+            break;
+        }
+        case SettingKind::OverlayStack: {
+            label(entry.rect, 0xE74B, entry.rect.right, Fg(0.95f));
+            const bool english = IslandTextLanguage() == TextLanguage::English;
+            for (int i = 0; i < kOverlayStackRows; ++i) {
+                const auto& r = m_overlayStackRows[i];
+                const int sliderId = OverlayStackRowSlider(i);
+                const IslandSlider& range = kIslandSliders[sliderId];
+                const int curVal = IslandSliderValue(sliderId);
+                const bool canDec = curVal > range.min;
+                const bool canInc = curVal < range.max;
+                const bool decHov = canDec &&
+                                    m_hover.part == Part::OverlayStackGapDec &&
+                                    m_hover.index == i;
+                const bool incHov = canInc &&
+                                    m_hover.part == Part::OverlayStackGapInc &&
+                                    m_hover.index == i;
+                const bool canUp = i > 1;
+                const bool canDn = i > 0 && i < kOverlayStackRows - 1;
+                const bool upHov = canUp &&
+                                   m_hover.part == Part::OverlayStackUp &&
+                                   m_hover.index == i;
+                const bool dnHov = canDn &&
+                                   m_hover.part == Part::OverlayStackDown &&
+                                   m_hover.index == i;
+                const int itemKey = i == 0 ? 100 : g_overlayStackOrder[i - 1];
+                const float lit = Hover(HoverKey(4170, itemKey),
+                                        decHov || incHov || upHov || dnHov);
+                const winrt::com_ptr<ID2D1Layer> layer =
+                    PushSwitchCard(target, brush, r.card, 1.0f, lit, 1.0f);
+                const float inset = std::round(10 * s);
+                const float mid = std::round((r.card.top + r.card.bottom) * 0.5f);
+                // Order number badge (1..3)
+                wchar_t numBuf[8];
+                swprintf_s(numBuf, L"%d", i + 1);
+                const D2D1_RECT_F numR{r.card.left + inset, r.card.top,
+                                       r.card.left + inset + std::round(16 * s),
+                                       r.card.bottom};
+                brush->SetColor(Fg(0.55f));
+                target->DrawText(numBuf, (UINT32)wcslen(numBuf),
+                                 m_smallFormat.get(), numR, brush);
+                // Item glyph
+                const float icoSz = std::round(22 * s);
+                const D2D1_RECT_F icoR{numR.right + std::round(4 * s),
+                                       mid - icoSz * 0.5f,
+                                       numR.right + std::round(4 * s) + icoSz,
+                                       mid + icoSz * 0.5f};
+                const WCHAR g = OverlayStackRowGlyph(i);
+                brush->SetColor(Fg(0.92f));
+                DrawGlyph(target, &g, 1, m_smallIconFormat.get(), icoR, brush);
+                // Item name
+                const float textL = icoR.right + std::round(8 * s);
+                const float textR = r.dec.left - std::round(6 * s);
+                brush->SetColor(Fg(0.92f));
+                DrawMarquee(target, brush, OverlayStackRowName(i, english),
+                            m_subtitleFormat.get(),
+                            {textL, r.card.top, textR, r.card.bottom}, false);
+                auto drawMiniBtn = [&](const D2D1_RECT_F& box, WCHAR glyph,
+                                       bool enabled, bool hov) {
+                    const float br = std::round(6 * s);
+                    if (enabled) {
+                        brush->SetColor(Fg(hov ? 0.18f : 0.08f));
+                        GlassFill(target, {box, br, br}, brush);
+                    }
+                    brush->SetColor(Fg(enabled ? (hov ? 0.96f : 0.72f) : 0.22f));
+                    DrawGlyph(target, &glyph, 1, m_smallIconFormat.get(), box,
+                              brush);
+                };
+                // Spacing stepper (-  X px  +)
+                drawMiniBtn(r.dec, 0xE738, canDec, decHov);
+                wchar_t valBuf[16];
+                swprintf_s(valBuf, L"%d px", curVal);
+                brush->SetColor(Fg(0.85f));
+                DrawAlignedText(target, brush, m_smallFormat.get(),
+                                DWRITE_TEXT_ALIGNMENT_CENTER, valBuf, r.val);
+                drawMiniBtn(r.inc, 0xE710, canInc, incHov);
+                // Reorder arrows (or Pin icon for Island anchor row 0)
+                if (i == 0) {
+                    const D2D1_RECT_F pinR{r.up.left, r.up.top, r.down.right,
+                                           r.down.bottom};
+                    const WCHAR pinGlyph = 0xE718;
+                    brush->SetColor(Fg(0.40f));
+                    DrawGlyph(target, &pinGlyph, 1, m_smallIconFormat.get(),
+                              pinR, brush);
+                } else {
+                    drawMiniBtn(r.up, 0xE70E, canUp, upHov);
+                    drawMiniBtn(r.down, 0xE70D, canDn, dnHov);
                 }
                 if (layer) {
                     target->PopLayer();
@@ -107049,6 +107544,33 @@ bool ControlPanel::OnMouseUp(POINT pt) {
         case Part::CarouselTabDown:
             if (MoveCarouselTab(hit.index, +1)) {
                 Render();
+            }
+            return true;
+        case Part::OverlayStackUp:
+            if (hit.index > 0 && MoveOverlayStackItem(hit.index - 1, -1)) {
+                Render();
+            }
+            return true;
+        case Part::OverlayStackDown:
+            if (hit.index > 0 && MoveOverlayStackItem(hit.index - 1, +1)) {
+                Render();
+            }
+            return true;
+        case Part::OverlayStackGapDec:
+        case Part::OverlayStackGapInc:
+            if (hit.index >= 0 && hit.index < kOverlayStackRows) {
+                const int sliderId = OverlayStackRowSlider(hit.index);
+                const IslandSlider& range = kIslandSliders[sliderId];
+                const int step = std::max(2, range.step);
+                const int delta =
+                    hit.part == Part::OverlayStackGapInc ? step : -step;
+                const int next = std::clamp(
+                    IslandSliderValue(sliderId) + delta, range.min,
+                    range.max);
+                if (next != IslandSliderValue(sliderId)) {
+                    SetIslandSlider(sliderId, next, true);
+                    Render();
+                }
             }
             return true;
         case Part::LyricsAppChip:
@@ -112653,6 +113175,7 @@ constexpr PrefField kPrefFields[] = {
      0},
     {IslandPref::NotifyClickList, &IslandSettings::islandNotifyClickList, 0},
     {IslandPref::MissedList, &IslandSettings::islandMissedList, 0},
+    {IslandPref::MediaCoverWheel, &IslandSettings::islandMediaCoverWheel, 1},
 };
 static_assert(std::size(kPrefFields) ==
               sizeof(kIslandPrefs) / sizeof(kIslandPrefs[0]));
@@ -113582,6 +114105,8 @@ bool ApplyProfileSettings(
         LoadCarouselTabsConfig();
         NotifyCarouselTabsChanged();
     }
+    LoadOverlayStackConfig();
+    NotifyOverlayStackChanged();
     g_iconLook++;
     if (const auto it = texts.find(L"islandMonitor"); it != texts.end()) {
         g_islandMonitor = it->second;
@@ -113825,6 +114350,7 @@ bool RestoreBackup(const std::wstring& text) {
     g_notifyRules.clear();
     g_petSoundsRead = false;
     LoadCarouselTabsConfig();
+    LoadOverlayStackConfig();
     LoadQuickStripConfig();
     LoadIgnoredUpdates();
     RestartIslandSoon();
@@ -113848,7 +114374,8 @@ void ResetIslandSettings() {
         Wh_DeleteValue(look.key);
     }
     for (PCWSTR name : {L"animationsIsland", L"placeX", L"placeY",
-                        L"islandCarouselMask", L"islandCarouselVer"}) {
+                        L"islandCarouselMask", L"islandCarouselVer",
+                        L"islandOverlayStackVer", L"islandOverlayStackOrder"}) {
         Wh_DeleteValue(name);
     }
     for (int i = 0; i < kCustomColors; i++) {
@@ -126450,9 +126977,6 @@ void Island::Render(bool force) {
     }
     RenderBarBubble();
     RenderPlacedBanner();
-    if (m_hud.IsVisible()) {
-        m_hud.SetBannerRect(ActiveBannerScreenRect());
-    }
     // (The neon drawn now or not: its flow's timer follows.)
     UpdateViceFlowTimer();
     m_petWindowLast = m_petWindowDrawn;
@@ -126484,6 +127008,7 @@ void Island::Render(bool force) {
     m_anchorCenterX = m_position.x + (LONG)std::lround((anchorDrawnRect.left + anchorDrawnRect.right) * 0.5f);
     m_anchorMonitor = CurrentMonitor();
     m_anchorMonitorRect = m_monitor;
+    SyncVerticalOverlayStack(false);
     if (!m_anchorPublishedOnce ||
         m_anchorVisible != prevAnchorVisible ||
         m_anchorIsOpen != prevAnchorIsOpen ||
@@ -129035,7 +129560,7 @@ void Island::AnimationFrame() {
         panels = panel->Animate(dt) || panels;
     }
     panels = m_settingsWindow.Animate(dt) || panels;
-    m_hud.SetBannerRect(ActiveBannerScreenRect());
+    SyncVerticalOverlayStack(false);
     panels = m_hud.Animate(dt) || panels;
     m_animating = expanding || panels || apps;
 }
@@ -132239,6 +132764,10 @@ void Island::ShowStatusNotice(WCHAR glyph,
 
 void NotifyCarouselTabsChanged() {
     ForEachIsland(&Island::SyncCarouselTabs);
+}
+
+void NotifyOverlayStackChanged() {
+    ForEachIsland(&Island::OnOverlayStackChanged);
 }
 
 void ShowIslandNotice(WCHAR glyph,
@@ -136441,7 +136970,12 @@ bool Island::PanelPlace(IslandItem item,
                            m_position.y + m_pill.top,
                            m_position.x + m_pill.right,
                            m_position.y + m_pill.bottom};
-    const float gap = (customGap >= 0.0f ? customGap : kPanelGap) * m_scale;
+    const float gap =
+        (customGap >= 0.0f
+             ? customGap
+             : (float)std::clamp(g_settings.islandDefaultPanelGap,
+                                 kDefaultPanelGapMin, kDefaultPanelGapMax)) *
+        m_scale;
     if (m_vertical) {
         // Upright on a side: beside the pill, towards the middle of the
         // screen, on its own (the shape that grows out of the pill is made
@@ -136471,12 +137005,22 @@ bool Island::PanelPlace(IslandItem item,
     if (!m_bar) {
         // Under the pill, under the item clicked (its middle for the
         // settings), coming out from behind it.
+        LONG anchorY = m_position.y +
+                       (LONG)(AtBottom() ? m_pill.top - gap
+                                         : m_pill.bottom + gap);
+        if (OverlayStackPopupBeforePanel() && m_hud.WantsVisible()) {
+            const RECT hr = m_hud.VisibleScreenRect();
+            if (hr.right > hr.left && hr.bottom > hr.top) {
+                anchorY = AtBottom()
+                              ? std::min(anchorY, hr.top - (LONG)std::lround(gap))
+                              : std::max(anchorY, hr.bottom + (LONG)std::lround(gap));
+            }
+        }
         *anchor = {
             m_position.x +
                 (LONG)(clicked ? (clicked->rect.left + clicked->rect.right) / 2
                                : (m_pill.left + m_pill.right) / 2),
-            m_position.y +
-                (LONG)(AtBottom() ? m_pill.top - gap : m_pill.bottom + gap)};
+            anchorY};
         *source = pill;
         *direction =
             AtBottom() ? Panel::Direction::Up : Panel::Direction::Down;
@@ -136504,8 +137048,17 @@ bool Island::PanelPlace(IslandItem item,
         const float half = std::round(kIslandIconSlot * IconScale()) / 2;
         from = {middle - half, m_pill.top, middle + half, m_pill.bottom};
     }
-    *anchor = {m_position.x + (LONG)((from.left + from.right) / 2),
-               m_position.y + (LONG)(m_pill.bottom + gap)};
+    const LONG barAnchorX = m_position.x + (LONG)((from.left + from.right) / 2);
+    LONG barAnchorY = m_position.y + (LONG)(m_pill.bottom + gap);
+    if (OverlayStackPopupBeforePanel() && m_hud.WantsVisible()) {
+        const RECT hr = m_hud.VisibleScreenRect();
+        const LONG halfW = (LONG)std::lround(190 * m_scale);
+        if (hr.right > hr.left && hr.bottom > hr.top &&
+            barAnchorX + halfW > hr.left && barAnchorX - halfW < hr.right) {
+            barAnchorY = std::max(barAnchorY, hr.bottom + (LONG)std::lround(gap));
+        }
+    }
+    *anchor = {barAnchorX, barAnchorY};
     *source = {m_position.x + from.left, m_position.y + from.top,
                m_position.x + from.right, m_position.y + from.bottom};
     *direction = Panel::Direction::Down;
@@ -139953,6 +140506,7 @@ void LoadSettings() {
     LoadNotificationScreens();
     LoadAnimationSettings();
     LoadCarouselTabsConfig();
+    LoadOverlayStackConfig();
     LoadQuickStripConfig();
     LoadTrayListSetting();
     const auto taskbarMode = WindhawkUtils::StringSetting::make(L"taskbarMode");
