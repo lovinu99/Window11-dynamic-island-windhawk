@@ -77541,12 +77541,14 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
     void Refresh() {
         const uint64_t rev = I1Modules::Media::Revision();
         const std::wstring prevTitle = m_snap.title;
+        const int64_t prevPosTicks = m_snap.positionTicks;
         if (rev != m_rev || !m_loaded) {
             m_rev = rev;
             m_loaded = true;
             m_snap = I1Modules::Media::GetSnapshot();
             const bool hasNewBytes = (m_snap.thumbnail && !m_snap.thumbnail->empty());
-            if (hasNewBytes && m_snap.thumbSerial != m_loadedArtSerial) {
+            const bool artUpdated = hasNewBytes && m_snap.thumbSerial != m_loadedArtSerial;
+            if (artUpdated) {
                 // Smoothly crossfade from previous cover + accent instead of flashing blank.
                 if (m_artBmp) {
                     m_prevArtBmp = std::move(m_artBmp);
@@ -77591,11 +77593,18 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
                     if (m_skipDir == 0) m_skipDir = 1;
                 }
             }
+            if (m_skipPendingAt > 0.0 &&
+                (!m_snap.present || m_snap.title != prevTitle || artUpdated ||
+                 (m_skipDir < 0 && prevPosTicks > 20000000LL &&
+                  m_snap.positionTicks < 20000000LL))) {
+                m_skipPendingAt = 0.0;
+            }
             if (IsOpen()) {
                 Layout();
                 if (m_activeTab == kTabMedia || m_tabAnimating) {
                     Render();
                     if (m_artCrossfadeAt > 0.0 || m_textSlideAt > 0.0 ||
+                        m_skipPendingAlpha > 0.004f ||
                         (!m_artBmp && m_snap.artLoading)) {
                         StartIslandAnimation();
                     }
@@ -77774,6 +77783,8 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
         }
         m_textSlideAt = 0.0;
         m_skipDir = 0;
+        m_skipPendingAt = 0.0;
+        m_skipPendingAlpha = 0.0f;
         m_hoverBtn = -1;
         m_pressedBtn = -1;
         m_hoverArt = false;
@@ -77788,6 +77799,8 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
         m_quickDropTile = -1;
         m_quickDragSrc = -1;
         m_quickDragHover = -1;
+        m_clipBarHover = false;
+        m_clipBarDragging = false;
         m_drop.Register(m_hwnd, this);
         m_marqueeStart = NowSeconds();
         m_lastAnimAt = m_marqueeStart;
@@ -77820,6 +77833,9 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
         m_scrubbing = false;
         if (m_pressedArt && GetCapture() == m_hwnd) ReleaseCapture();
         m_pressedArt = false;
+        if (m_clipBarDragging && GetCapture() == m_hwnd) ReleaseCapture();
+        m_clipBarDragging = false;
+        m_clipBarHover = false;
         m_hoverArt = false;
         m_pressedBtn = -1;
         m_hoverBtn = -1;
@@ -77832,6 +77848,8 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
         m_tabRefreshPending = false;
         m_wheelAccum = 0;
         m_artWheelAccum = 0;
+        m_skipPendingAt = 0.0;
+        m_skipPendingAlpha = 0.0f;
         if (m_tabPersistDirty) {
             m_tabPersistDirty = false;
             Wh_SetIntValue(L"i1CarouselTab", m_activeTab);
@@ -77852,6 +77870,7 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
         m_pressedBtn = -1;
         m_pressedArt = false;
         m_hoverArt = false;
+        m_clipBarDragging = false;
     }
 
     void OnDestroy() override {
@@ -77874,6 +77893,7 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
         m_artBloomGrad = nullptr;
         m_prevArtBloomGrad = nullptr;
         m_artBloomValid = false;
+        m_shimmerGrad = nullptr;
         m_loadedArtSerial = 0;
         m_cachedTitleLayout = nullptr;
         m_cachedTitleKey.clear();
@@ -78043,11 +78063,28 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
             const bool textSlideActive = (m_textSlideAt > 0.0) && (now - m_textSlideAt < 0.26);
             if (m_textSlideAt > 0.0 && !textSlideActive) {
                 m_textSlideAt = 0.0;
-                m_skipDir = 0;
+                if (m_skipPendingAt == 0.0) m_skipDir = 0;
             }
+            if (m_skipPendingAt > 0.0 && (now - m_skipPendingAt >= 1.8)) {
+                m_skipPendingAt = 0.0;
+            }
+            {
+                const float targetSkipP = (m_snap.present && m_skipPendingAt > 0.0) ? 1.0f : 0.0f;
+                const float skipTau = targetSkipP > m_skipPendingAlpha ? 0.045f : 0.13f;
+                m_skipPendingAlpha += (targetSkipP - m_skipPendingAlpha) *
+                                      (1.0f - std::exp(-(float)step / skipTau));
+                if (std::fabs(targetSkipP - m_skipPendingAlpha) < 0.004f) {
+                    m_skipPendingAlpha = targetSkipP;
+                } else {
+                    active = true;
+                }
+            }
+            const bool skipSpinActive =
+                m_snap.present && (m_skipPendingAt > 0.0 || m_skipPendingAlpha > 0.004f);
             const bool artSpinActive = m_snap.present && m_snap.artLoading && !m_artBmp;
             const bool marqueeActive = m_titleOverflows && (m_hoverTitle || m_snap.playing);
-            if (crossfadeActive || textSlideActive || artSpinActive || marqueeActive || active) {
+            if (crossfadeActive || textSlideActive || artSpinActive || skipSpinActive ||
+                marqueeActive || active) {
                 m_idleMotion = false;
                 m_idleFrameSeconds = kIdleFrameSeconds;
                 return true;
@@ -78165,6 +78202,10 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
             UpdateScrubAt(x, false);
             return true;
         }
+        if (m_clipBarDragging) {
+            UpdateClipScrollFromY(y);
+            return true;
+        }
         // QuickStrip drag-to-reorder: pass the threshold, then track the
         // hovered cell under the drag cursor for visual feedback.
         if (m_quickDragSrc >= 0) {
@@ -78235,6 +78276,7 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
             m_hoverScrub = nextScrub;
             m_hoverTitle = nextTitle;
             m_hoverArt = nextArt;
+            m_clipBarHover = false;
         } else {
             int nextHdr = 0;
             int nextRow = -1;
@@ -78251,6 +78293,16 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
                 StartIslandAnimation();
                 changed = true;
             }
+            bool nextClipBar = false;
+            if (m_activeTab == kTabClipboard && ClipMaxScroll() > 0) {
+                D2D1_RECT_F sbHit{};
+                ClipScrollBarGeometry(nullptr, &sbHit, nullptr, nullptr);
+                nextClipBar = InRect(sbHit, x, y);
+            }
+            if (nextClipBar != m_clipBarHover) {
+                m_clipBarHover = nextClipBar;
+                changed = true;
+            }
         }
         return changed;
     }
@@ -78259,7 +78311,8 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
         const bool hadArt = m_hoverArt;
         const bool had = (m_hoverBtn >= 0 || m_hoverScrub ||
                           m_hoverTitle || m_hoverDot >= 0 || m_hoverRow >= 0 ||
-                          m_hoverRowRemove || m_hoverHdrBtn != 0 || m_hoverArt);
+                          m_hoverRowRemove || m_hoverHdrBtn != 0 || m_hoverArt ||
+                          m_clipBarHover);
         m_hoverBtn = -1;
         m_hoverDot = -1;
         m_hoverRow = -1;
@@ -78268,6 +78321,7 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
         m_hoverScrub = false;
         m_hoverTitle = false;
         m_hoverArt = false;
+        m_clipBarHover = false;
         if (hadArt) StartIslandAnimation();
         return had;
     }
@@ -78308,6 +78362,23 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
                 return true;
             }
         }
+        if (m_activeTab == kTabClipboard && ClipMaxScroll() > 0) {
+            D2D1_RECT_F sbHit{};
+            float thumbTop = 0.0f, thumbH = 0.0f;
+            ClipScrollBarGeometry(nullptr, &sbHit, &thumbTop, &thumbH);
+            if (InRect(sbHit, x, y)) {
+                m_clipBarDragging = true;
+                m_clipBarHover = true;
+                if (y >= thumbTop && y <= thumbTop + thumbH) {
+                    m_clipBarGrabOffset = y - thumbTop;
+                } else {
+                    m_clipBarGrabOffset = thumbH * 0.5f;
+                    UpdateClipScrollFromY(y);
+                }
+                SetCapture(m_hwnd);
+                return true;
+            }
+        }
         // QuickStrip: press on a filled tile arms drag-to-reorder. A quick
         // release (no drag past the threshold) still executes the slot below.
         if (m_activeTab == kTabQuickStrip) {
@@ -78343,6 +78414,11 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
             m_scrubbing = false;
             return true;
         }
+        if (m_clipBarDragging) {
+            if (GetCapture() == m_hwnd) ReleaseCapture();
+            m_clipBarDragging = false;
+            return true;
+        }
         // QuickStrip drag-to-reorder: commit the swap on release, or fall
         // through to a normal click when no drag threshold was passed.
         if (m_quickDragSrc >= 0) {
@@ -78371,11 +78447,13 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
             if (GetCapture() == m_hwnd) ReleaseCapture();
             StartIslandAnimation();
             if (btn >= 0 && btn < 3 && InRect(m_btnHitRects[btn], x, y)) {
-                if (btn == 0) m_skipDir = -1;
-                else if (btn == 2) m_skipDir = 1;
-                SendMediaCommand(btn == 0 ? MediaCommand::Previous
-                                 : btn == 1 ? MediaCommand::PlayPause
-                                            : MediaCommand::Next);
+                if (btn == 0) {
+                    TriggerTrackSwitch(false);
+                } else if (btn == 2) {
+                    TriggerTrackSwitch(true);
+                } else {
+                    SendMediaCommand(MediaCommand::PlayPause);
+                }
             }
             return true;
         }
@@ -78420,9 +78498,7 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
                 if (std::abs(m_artWheelAccum) >= WHEEL_DELTA &&
                     now - m_artWheelSkippedAt >= kMediaWheelSeconds) {
                     const bool goNext = m_artWheelAccum > 0;
-                    m_skipDir = goNext ? 1 : -1;
-                    SendMediaCommand(goNext ? MediaCommand::Next
-                                            : MediaCommand::Previous);
+                    TriggerTrackSwitch(goNext);
                     m_artWheelSkippedAt = now;
                     m_artWheelAccum = 0;
                     m_wheelAccum = 0;
@@ -78450,6 +78526,18 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
 
         // Plain wheel always changes carousel tabs; Shift+wheel browses the active
         // tab's internal list (File Tray / Clipboard) without switching tabs.
+        // In Clipboard, wheeling directly over the scrollbar or < 1/N > pager
+        // also scrolls the list while keeping outer tab scrolling independent.
+        if (m_activeTab == kTabClipboard && !m_tabAnimating &&
+            ClipMaxScroll() > 0 && m_hoverDot < 0 &&
+            (now - m_lastWheelStepAt >= 0.30) && m_hwnd) {
+            POINT pt{};
+            if (GetCursorPos(&pt) && ScreenToClient(m_hwnd, &pt) &&
+                HitClipScrollZone((float)pt.x, (float)pt.y)) {
+                m_clipScroll = std::clamp(m_clipScroll + dir, 0, ClipMaxScroll());
+                return true;
+            }
+        }
         if (shiftHeld && m_hoverDot < 0) {
             if (m_activeTab == kTabFileTray) {
                 const int total = (int)Shelf().size();
@@ -78488,6 +78576,20 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
     bool HitMediaArt(float x, float y) const {
         if (!m_snap.present) return false;
         return InRect(m_artRect, x, y);
+    }
+
+    // Dispatches Next/Previous and arms the Apple Music / Spotify shimmer
+    // placeholder so the user sees immediate feedback for both transport clicks
+    // and cover wheel.
+    void TriggerTrackSwitch(bool goNext) {
+        const double now = NowSeconds();
+        if (m_skipPendingAlpha < 0.05f) {
+            m_skipWaveStart = now;
+        }
+        m_skipDir = goNext ? 1 : -1;
+        m_skipPendingAt = now;
+        SendMediaCommand(goNext ? MediaCommand::Next : MediaCommand::Previous);
+        StartIslandAnimation();
     }
 
     static float SmoothStep01(float t) {
@@ -78890,11 +78992,29 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
         EnsureArtBitmap(target);
         const D2D1_COLOR_F accent = MediaAccentAt(now);
 
-        const float hoverScale = 1.0f + 0.055f * m_artHover;
+        // Unified Apple Music / Spotify track-switch shimmer state (0 per-frame allocs).
+        const float skipPa = SmoothStep01(m_skipPendingAlpha);
+        const float shimmerSpanL = m_artRect.left;
+        const float shimmerSpanR = m_titleRect.right;
+        const float shimmerBandW = std::round(115.0f * s);
+        const float shimmerT =
+            (float)std::fmod(std::max(0.0, now - m_skipWaveStart), 1.05) / 1.05f;
+        const float shimmerX = (shimmerSpanL - shimmerBandW * 0.65f) +
+                               shimmerT * ((shimmerSpanR - shimmerSpanL) + shimmerBandW * 1.30f);
+        const D2D1_POINT_2F shimmerP0{shimmerX - shimmerBandW * 0.5f, m_artRect.top};
+        const D2D1_POINT_2F shimmerP1{shimmerX + shimmerBandW * 0.5f,
+                                      m_artRect.top + std::round(22.0f * s)};
+
+        const float hoverScale = (1.0f + 0.055f * m_artHover) * (1.0f - 0.028f * skipPa);
+        const float coverNudgeX =
+            (skipPa > 0.005f && m_skipDir != 0)
+                ? (-((float)m_skipDir) * std::round(2.5f * s) * skipPa)
+                : 0.0f;
+        const D2D1_POINT_2F artCenter{ac.x + coverNudgeX, ac.y};
         const float artHalfW = (m_artRect.right - m_artRect.left) * 0.5f * hoverScale;
         const float artHalfH = (m_artRect.bottom - m_artRect.top) * 0.5f * hoverScale;
-        const D2D1_RECT_F drawArtRect{ac.x - artHalfW, ac.y - artHalfH,
-                                      ac.x + artHalfW, ac.y + artHalfH};
+        const D2D1_RECT_F drawArtRect{artCenter.x - artHalfW, artCenter.y - artHalfH,
+                                      artCenter.x + artHalfW, artCenter.y + artHalfH};
         const float drawArtR = artR * hoverScale;
 
         // Flat rounded-square cover: depth comes only from outside the artwork —
@@ -78917,7 +79037,8 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
                 const float sc = 0.96f + 0.04f * cf;
                 const float hw = artHalfW * sc;
                 const float hh = artHalfH * sc;
-                const D2D1_RECT_F dr{ac.x - hw, ac.y - hh, ac.x + hw, ac.y + hh};
+                const D2D1_RECT_F dr{artCenter.x - hw, artCenter.y - hh,
+                                     artCenter.x + hw, artCenter.y + hh};
                 DrawCoverWithBitmapBrush(target, m_artBmp.get(), m_artBrush, m_artBrushSrc,
                                          dr, drawArtR * sc, 0.0f, cf);
             } else {
@@ -78928,20 +79049,31 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
         } else if (m_snap.artLoading) {
             const float rad = std::round(13 * s);
             brush->SetColor(Fg(0.16f));
-            target->DrawEllipse(D2D1::Ellipse(ac, rad, rad), brush, std::max(1.5f, 2.0f * s));
+            target->DrawEllipse(D2D1::Ellipse(artCenter, rad, rad), brush, std::max(1.5f, 2.0f * s));
             const float ang0 = (float)std::fmod(now * 5.2, 6.2831853);
             brush->SetColor(D2D1::ColorF(accent.r, accent.g, accent.b, 0.94f));
             for (int k = 0; k < 10; ++k) {
                 const float a1 = ang0 + k * 0.22f;
                 const float a2 = a1 + 0.24f;
-                target->DrawLine({ac.x + std::cos(a1) * rad, ac.y + std::sin(a1) * rad},
-                                 {ac.x + std::cos(a2) * rad, ac.y + std::sin(a2) * rad},
+                target->DrawLine({artCenter.x + std::cos(a1) * rad, artCenter.y + std::sin(a1) * rad},
+                                 {artCenter.x + std::cos(a2) * rad, artCenter.y + std::sin(a2) * rad},
                                  brush, std::max(1.6f, 2.2f * s));
             }
         } else {
             brush->SetColor(D2D1::ColorF(accent.r, accent.g, accent.b, 0.88f));
             const WCHAR note = 0xE8D6;
             target->DrawText(&note, 1, m_bigIconFmt.get(), drawArtRect, brush, tOpts);
+        }
+
+        // Apple Music / Spotify diagonal frosted sheen over the cover while switching tracks.
+        if (skipPa > 0.01f) {
+            brush->SetColor(g_theme.light ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f * skipPa)
+                                          : D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.18f * skipPa));
+            target->FillRoundedRectangle(D2D1::RoundedRect(drawArtRect, drawArtR, drawArtR), brush);
+            if (auto* sh = EnsureShimmerBrush(target, shimmerP0, shimmerP1,
+                                              (g_theme.light ? 0.42f : 0.24f) * skipPa)) {
+                target->FillRoundedRectangle(D2D1::RoundedRect(drawArtRect, drawArtR, drawArtR), sh);
+            }
         }
 
         // Subtle press tint over the cover (click-to-open-source feedback).
@@ -78960,6 +79092,9 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
             const float dir = (m_skipDir < 0) ? -1.0f : 1.0f;
             textSlideX = dir * std::round(7.0f * s) * (1.0f - eased);
             textFade = 0.35f + 0.65f * eased;
+        }
+        if (skipPa > 0.01f) {
+            textFade *= (1.0f - skipPa);
         }
 
         // Apple Dynamic Island / Alcove Pure typography: 2 clean lines + mini source pill badge
@@ -78987,32 +79122,34 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
         if (titleScrolls) {
             scrollX = MarqueeLoopShift(now - m_marqueeStart, cycleDist, s);
         }
-        brush->SetColor(Fg(0.97f * textFade));
-        target->PushAxisAlignedClip(m_titleRect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        if (m_cachedTitleLayout) {
-            target->DrawTextLayout(
-                {m_titleRect.left + textSlideX - scrollX, m_titleRect.top},
-                m_cachedTitleLayout.get(), brush,
-                D2D1_DRAW_TEXT_OPTIONS_NO_SNAP |
-                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-            if (titleScrolls && m_titleRect.left + textSlideX - scrollX + cycleDist < m_titleRect.right) {
+        if (textFade > 0.02f) {
+            brush->SetColor(Fg(0.97f * textFade));
+            target->PushAxisAlignedClip(m_titleRect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            if (m_cachedTitleLayout) {
                 target->DrawTextLayout(
-                    {m_titleRect.left + textSlideX - scrollX + cycleDist, m_titleRect.top},
+                    {m_titleRect.left + textSlideX - scrollX, m_titleRect.top},
                     m_cachedTitleLayout.get(), brush,
                     D2D1_DRAW_TEXT_OPTIONS_NO_SNAP |
                         D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                if (titleScrolls && m_titleRect.left + textSlideX - scrollX + cycleDist < m_titleRect.right) {
+                    target->DrawTextLayout(
+                        {m_titleRect.left + textSlideX - scrollX + cycleDist, m_titleRect.top},
+                        m_cachedTitleLayout.get(), brush,
+                        D2D1_DRAW_TEXT_OPTIONS_NO_SNAP |
+                            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                }
+            } else {
+                target->DrawText(titleStr.c_str(), (UINT32)titleStr.size(), m_titleFmt.get(), m_titleRect, brush, tOpts);
             }
-        } else {
-            target->DrawText(titleStr.c_str(), (UINT32)titleStr.size(), m_titleFmt.get(), m_titleRect, brush, tOpts);
+            target->PopAxisAlignedClip();
         }
-        target->PopAxisAlignedClip();
 
         std::wstring subtitle = m_snap.artist;
         if (!m_snap.album.empty() && m_snap.album != m_snap.artist) {
             if (!subtitle.empty()) subtitle += L" \u00B7 ";
             subtitle += m_snap.album;
         }
-        if (!subtitle.empty()) {
+        if (!subtitle.empty() && textFade > 0.02f) {
             brush->SetColor(Fg(0.74f * textFade));
             target->PushAxisAlignedClip(m_artistRect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             target->DrawText(subtitle.c_str(), (UINT32)subtitle.size(), m_artistFmt.get(),
@@ -79020,6 +79157,37 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
                               m_artistRect.right + textSlideX, m_artistRect.bottom},
                              brush, tOpts);
             target->PopAxisAlignedClip();
+        }
+
+        // Sleek Apple Music / Spotify skeleton shimmer pills for title & artist while switching.
+        if (skipPa > 0.01f) {
+            const float titlePillH = std::round(11.0f * s);
+            const float titlePillW = std::min(availW, std::round(148.0f * s));
+            const float titleCy = (m_titleRect.top + m_titleRect.bottom) * 0.5f + std::round(1.0f * s);
+            const D2D1_RECT_F titleSkel{m_titleRect.left, titleCy - titlePillH * 0.5f,
+                                        m_titleRect.left + titlePillW, titleCy + titlePillH * 0.5f};
+            const float titleSkelR = titlePillH * 0.5f;
+
+            const float artistPillH = std::round(8.0f * s);
+            const float artistPillW = std::min(availW, std::round(96.0f * s));
+            const float artistCy = (m_artistRect.top + m_artistRect.bottom) * 0.5f;
+            const D2D1_RECT_F artistSkel{m_artistRect.left, artistCy - artistPillH * 0.5f,
+                                         m_artistRect.left + artistPillW, artistCy + artistPillH * 0.5f};
+            const float artistSkelR = artistPillH * 0.5f;
+
+            brush->SetColor(Fg((g_theme.light ? 0.09f : 0.11f) * skipPa));
+            target->FillRoundedRectangle(D2D1::RoundedRect(titleSkel, titleSkelR, titleSkelR), brush);
+            brush->SetColor(Fg((g_theme.light ? 0.075f : 0.085f) * skipPa));
+            target->FillRoundedRectangle(D2D1::RoundedRect(artistSkel, artistSkelR, artistSkelR), brush);
+
+            if (auto* sh = EnsureShimmerBrush(target, shimmerP0, shimmerP1,
+                                              (g_theme.light ? 0.52f : 0.22f) * skipPa)) {
+                target->FillRoundedRectangle(D2D1::RoundedRect(titleSkel, titleSkelR, titleSkelR), sh);
+            }
+            if (auto* sh = EnsureShimmerBrush(target, shimmerP0, shimmerP1,
+                                              (g_theme.light ? 0.46f : 0.18f) * skipPa)) {
+                target->FillRoundedRectangle(D2D1::RoundedRect(artistSkel, artistSkelR, artistSkelR), sh);
+            }
         }
 
         // Sleek frosted mini source pill badge (cached width measurement -> 0 per-frame DWrite allocs)
@@ -79077,7 +79245,7 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
                          ? FormatTime(endSec)
                          : (L"-" + FormatTime(std::max<int64_t>(0, endSec - dispSec)));
         }
-        brush->SetColor(Fg(0.60f));
+        brush->SetColor(Fg(0.60f * (1.0f - 0.55f * skipPa)));
         target->DrawText(elStr.c_str(), (UINT32)elStr.size(), m_timeLeftFmt.get(), m_elRect, brush, tOpts);
         target->DrawText(remStr.c_str(), (UINT32)remStr.size(), m_timeRightFmt.get(), m_remRect, brush, tOpts);
 
@@ -79088,13 +79256,22 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
         brush->SetColor(I1SurfaceRaisedStrong());
         target->FillRoundedRectangle(D2D1::RoundedRect(trackR, barHalf, barHalf), brush);
         const float fillW = (trackR.right - trackR.left) * frac;
-        if (fillW > 0.5f) {
+        const float fillAlpha = 1.0f - 0.70f * skipPa;
+        if (fillW > 0.5f && fillAlpha > 0.02f) {
             const D2D1_RECT_F fillR{trackR.left, trackR.top, trackR.left + fillW, trackR.bottom};
-            if (auto* grad = m_canvas.TrackGradient(fillR, accent, 1.0f)) {
+            if (auto* grad = m_canvas.TrackGradient(fillR, accent, fillAlpha)) {
                 target->FillRoundedRectangle(D2D1::RoundedRect(fillR, barHalf, barHalf), grad);
             } else {
-                brush->SetColor(D2D1::ColorF(accent.r, accent.g, accent.b, 0.96f));
+                brush->SetColor(D2D1::ColorF(accent.r, accent.g, accent.b, 0.96f * fillAlpha));
                 target->FillRoundedRectangle(D2D1::RoundedRect(fillR, barHalf, barHalf), brush);
+            }
+        }
+        if (skipPa > 0.01f) {
+            if (auto* sh = EnsureShimmerBrush(target,
+                                              {shimmerX - shimmerBandW * 0.45f, cyScrub},
+                                              {shimmerX + shimmerBandW * 0.45f, cyScrub},
+                                              (g_theme.light ? 0.55f : 0.34f) * skipPa)) {
+                target->FillRoundedRectangle(D2D1::RoundedRect(trackR, barHalf, barHalf), sh);
             }
         }
         if (scrubActive) {
@@ -79117,22 +79294,26 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
             const D2D1_POINT_2F bc{(r.left + r.right) * 0.5f, (r.top + r.bottom) * 0.5f};
             const bool hov = (m_hoverBtn == i);
             const float press = m_btnPress[i];
+            const float skipCue =
+                ((i == 0 && m_skipDir < 0) || (i == 2 && m_skipDir > 0)) ? skipPa : 0.0f;
             const float rad = ((r.right - r.left) * 0.5f) * (1.0f - 0.12f * press);
 
-            // Hover/press-only faint ellipse background (none at rest).
-            if (hov || press > 0.01f) {
-                const float a = (hov ? 0.11f : 0.0f) + 0.14f * press;
+            // Hover/press/active-skip faint ellipse background (none at rest).
+            if (hov || press > 0.01f || skipCue > 0.01f) {
+                const float a = (hov ? 0.11f : 0.0f) + 0.14f * press + 0.11f * skipCue;
+                const float accentMix = std::clamp(press + skipCue * 0.85f, 0.0f, 1.0f);
                 const D2D1_COLOR_F restCol = g_theme.light ? D2D1::ColorF(0, 0, 0, a)
                                                            : D2D1::ColorF(1, 1, 1, a);
                 const D2D1_COLOR_F bgCol{
-                    restCol.r + (accent.r - restCol.r) * press,
-                    restCol.g + (accent.g - restCol.g) * press,
-                    restCol.b + (accent.b - restCol.b) * press,
+                    restCol.r + (accent.r - restCol.r) * accentMix,
+                    restCol.g + (accent.g - restCol.g) * accentMix,
+                    restCol.b + (accent.b - restCol.b) * accentMix,
                     a};
                 brush->SetColor(bgCol);
                 target->FillEllipse({bc, rad, rad}, brush);
             }
-            const float icOp = std::clamp((hov ? 0.98f : 0.80f) + 0.18f * press, 0.0f, 1.0f);
+            const float icOp =
+                std::clamp((hov ? 0.98f : 0.80f) + 0.18f * std::max(press, skipCue), 0.0f, 1.0f);
             brush->SetColor(Fg(icOp));
             if (i == 0) {
                 DrawSkipVector(target, brush, bc, false, (0.90f - 0.10f * press) * s);
@@ -79555,6 +79736,103 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
     }
 
     // ── TAB 4: CLIPBOARD (Exact 1:1 Mod 2 DrawClipboardDashboard) ────────────
+    static constexpr int kClipCap = 4;
+
+    int ClipMaxScroll() const {
+        return std::max(0, (int)m_clipItems.size() - kClipCap);
+    }
+
+    int ClipPageCount() const {
+        return std::max(1, ((int)m_clipItems.size() + kClipCap - 1) / kClipCap);
+    }
+
+    int ClipCurrentPage() const {
+        const int maxOff = ClipMaxScroll();
+        if (maxOff <= 0) return 0;
+        const int pages = ClipPageCount();
+        if (m_clipScroll >= maxOff) return pages - 1;
+        return std::clamp(m_clipScroll / kClipCap, 0, pages - 1);
+    }
+
+    float ClipRowRightEdge() const {
+        const float padR = ContentRightEdge();
+        return ClipMaxScroll() > 0 ? (padR - std::round(11 * m_scale)) : padR;
+    }
+
+    void ClipHeaderRects(D2D1_RECT_F* prevR, D2D1_RECT_F* pageR,
+                         D2D1_RECT_F* nextR, D2D1_RECT_F* binR) const {
+        const float s = m_scale;
+        const float padR = ContentRightEdge();
+        const float top = std::round(11 * s);
+        const float sz = std::round(20 * s);
+        *binR = {padR - sz, top, padR, top + sz};
+        if (ClipMaxScroll() > 0) {
+            const float navW = std::round(18 * s);
+            const float pageW = std::round(28 * s);
+            const float gap = std::round(6 * s);
+            *nextR = {binR->left - gap - navW, top, binR->left - gap, top + sz};
+            *pageR = {nextR->left - pageW, top, nextR->left, top + sz};
+            *prevR = {pageR->left - navW, top, pageR->left, top + sz};
+        } else {
+            *prevR = {};
+            *pageR = {};
+            *nextR = {};
+        }
+    }
+
+    void ClipScrollBarGeometry(D2D1_RECT_F* trackR, D2D1_RECT_F* hitR,
+                               float* thumbTop, float* thumbH) const {
+        const float s = m_scale;
+        const float padR = ContentRightEdge();
+        const float rowR = ClipRowRightEdge();
+        const float listTop = std::round(34 * s);
+        const float rowH = std::round(28 * s);
+        const float rowGap = std::round(5 * s);
+        const float listBot = listTop + kClipCap * rowH + (kClipCap - 1) * rowGap;
+        const bool active = m_clipBarHover || m_clipBarDragging;
+        const float barW = std::max(2.5f, (active ? 5.0f : 3.0f) * s);
+        const float cx = (rowR + padR) * 0.5f + std::round(1.0f * s);
+        if (trackR) *trackR = {cx - barW * 0.5f, listTop, cx + barW * 0.5f, listBot};
+        if (hitR) {
+            *hitR = {rowR + std::round(1 * s), listTop - std::round(2 * s),
+                     padR + std::round(2 * s), listBot + std::round(2 * s)};
+        }
+        const int total = (int)m_clipItems.size();
+        const float span = std::max(1.0f, listBot - listTop);
+        const float th = std::max(18.0f * s, span * (float)kClipCap / (float)std::max(1, total));
+        const float maxOff = (float)std::max(1, total - kClipCap);
+        const float t = std::clamp((float)m_clipScroll / maxOff, 0.0f, 1.0f);
+        if (thumbH) *thumbH = th;
+        if (thumbTop) *thumbTop = listTop + (span - th) * t;
+    }
+
+    bool HitClipScrollZone(float x, float y) const {
+        if (ClipMaxScroll() <= 0) return false;
+        D2D1_RECT_F hitR{};
+        ClipScrollBarGeometry(nullptr, &hitR, nullptr, nullptr);
+        if (InRect(hitR, x, y)) return true;
+        D2D1_RECT_F prevR{}, pageR{}, nextR{}, binR{};
+        ClipHeaderRects(&prevR, &pageR, &nextR, &binR);
+        const D2D1_RECT_F pagerBox{prevR.left, prevR.top, nextR.right, nextR.bottom};
+        return InRect(pagerBox, x, y);
+    }
+
+    bool UpdateClipScrollFromY(float y) {
+        const int maxOff = ClipMaxScroll();
+        if (maxOff <= 0) return false;
+        D2D1_RECT_F trackR{};
+        float thumbH = 0.0f;
+        ClipScrollBarGeometry(&trackR, nullptr, nullptr, &thumbH);
+        const float travel = std::max(1.0f, (trackR.bottom - trackR.top) - thumbH);
+        const float t = std::clamp((y - m_clipBarGrabOffset - trackR.top) / travel, 0.0f, 1.0f);
+        const int next = std::clamp((int)std::lround(t * (float)maxOff), 0, maxOff);
+        if (next != m_clipScroll) {
+            m_clipScroll = next;
+            return true;
+        }
+        return false;
+    }
+
     void DrawClipboardTab(ID2D1RenderTarget* target, ID2D1SolidColorBrush* brush, double now) {
         const float s = m_scale;
         const float H = (float)m_size.cy;
@@ -79562,22 +79840,42 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
         const float padR = ContentRightEdge();
         const D2D1_DRAW_TEXT_OPTIONS tOpts = TabTextOpts();
         const int total = (int)m_clipItems.size();
+        const int maxOff = ClipMaxScroll();
+        m_clipScroll = std::clamp(m_clipScroll, 0, maxOff);
+
+        D2D1_RECT_F prevR{}, pageR{}, nextR{}, binBox{};
+        ClipHeaderRects(&prevR, &pageR, &nextR, &binBox);
 
         brush->SetColor(Fg(0.96f));
         const PCWSTR title = L"Clipboard";
         target->DrawText(title, (UINT32)wcslen(title), m_headerFmt.get(),
-                         {padL, std::round(12 * s), padR - std::round(100 * s), std::round(30 * s)}, brush, tOpts);
+                         {padL, std::round(12 * s), padL + std::round(82 * s), std::round(30 * s)}, brush, tOpts);
 
-        const float btnSz = std::round(20 * s);
-        const float btnTop = std::round(11 * s);
-        const D2D1_RECT_F binBox{padR - btnSz, btnTop, padR, btnTop + btnSz};
-        if (total > 0) {
+        const float countRight = (maxOff > 0 ? prevR.left : binBox.left) - std::round(8 * s);
+        if (total > 0 && countRight > padL + std::round(84 * s)) {
             wchar_t cnt[48];
             if (m_hoverHdrBtn == 2) wcscpy_s(cnt, L"Clear all");
             else swprintf_s(cnt, L"%d today", total);
             brush->SetColor(Fg(0.68f));
             target->DrawText(cnt, (UINT32)wcslen(cnt), m_smallTrailFmt.get(),
-                             {padL, std::round(12 * s), binBox.left - std::round(8 * s), std::round(30 * s)}, brush, tOpts);
+                             {padL + std::round(80 * s), std::round(12 * s), countRight, std::round(30 * s)}, brush, tOpts);
+        }
+        if (maxOff > 0) {
+            const bool canPrev = m_clipScroll > 0;
+            const bool canNext = m_clipScroll < maxOff;
+            auto drawPagerBtn = [&](const D2D1_RECT_F& r, WCHAR g, bool enabled, bool hov) {
+                const float rad = std::round(6 * s);
+                brush->SetColor((enabled && hov) ? Fg(0.16f) : I1SurfaceRaised());
+                target->FillRoundedRectangle({r, rad, rad}, brush);
+                brush->SetColor(enabled ? (hov ? Accent(0.96f) : Fg(0.78f)) : Fg(0.28f));
+                DrawGlyph(target, &g, 1, m_smallIconFmt.get(), r, brush, tOpts);
+            };
+            drawPagerBtn(prevR, 0xE76B, canPrev, m_hoverHdrBtn == 3);
+            wchar_t pgBuf[16];
+            swprintf_s(pgBuf, L"%d/%d", ClipCurrentPage() + 1, ClipPageCount());
+            brush->SetColor(Fg(0.68f));
+            target->DrawText(pgBuf, (UINT32)wcslen(pgBuf), m_badgeFmt.get(), pageR, brush, tOpts);
+            drawPagerBtn(nextR, 0xE76C, canNext, m_hoverHdrBtn == 4);
         }
         DrawBinButton(target, brush, binBox, total > 0, m_hoverHdrBtn == 2);
 
@@ -79595,17 +79893,16 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
             return;
         }
 
+        const float rowR = ClipRowRightEdge();
         const float rowH = std::round(28 * s);
         const float rowGap = std::round(5 * s);
-        constexpr int cap = 4;
-        m_clipScroll = std::clamp(m_clipScroll, 0, std::max(0, total - cap));
         const int64_t unixNow = (int64_t)time(nullptr);
 
-        for (int i = 0; i < cap && m_clipScroll + i < total; ++i) {
+        for (int i = 0; i < kClipCap && m_clipScroll + i < total; ++i) {
             const auto& it = m_clipItems[m_clipScroll + i];
             const float y0 = listTop + i * (rowH + rowGap);
-            const D2D1_RECT_F row{padL, y0, padR, y0 + rowH};
-            const bool hov = (m_hoverRow == i);
+            const D2D1_RECT_F row{padL, y0, rowR, y0 + rowH};
+            const bool hov = (!m_clipBarDragging && m_hoverRow == i);
             const bool flash = (m_clipFlashId == it.id && now < m_clipFlashUntil);
             DrawMod2Card(target, brush, row, std::round(8 * s), hov);
 
@@ -79654,8 +79951,17 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
             target->DrawText(text.c_str(), (UINT32)text.size(), m_smallFmt.get(),
                              {row.left + std::round(36 * s), row.top, row.right - sideW - std::round(4 * s), row.bottom}, brush, tOpts);
         }
-        DrawMiniScrollBar(target, brush, padR + std::round(3.5f * s), listTop,
-                          listTop + cap * rowH + (cap - 1) * rowGap, total, cap, m_clipScroll);
+        if (maxOff > 0) {
+            D2D1_RECT_F trackR{};
+            float thumbTop = 0.0f, thumbH = 0.0f;
+            ClipScrollBarGeometry(&trackR, nullptr, &thumbTop, &thumbH);
+            const float rad = (trackR.right - trackR.left) * 0.5f;
+            const bool active = m_clipBarHover || m_clipBarDragging;
+            brush->SetColor(active ? Fg(0.14f) : I1SurfaceRaisedStrong());
+            target->FillRoundedRectangle({trackR, rad, rad}, brush);
+            brush->SetColor(Accent(active ? 0.96f : 0.74f));
+            target->FillRoundedRectangle({{trackR.left, thumbTop, trackR.right, thumbTop + thumbH}, rad, rad}, brush);
+        }
     }
 
     // ── TAB 5: BLUETOOTH (Exact 1:1 Mod 2 DrawBluetoothDashboard + mini battery)
@@ -79797,19 +80103,23 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
                 }
             }
         } else if (m_activeTab == kTabClipboard) {
-            const float btnSz = std::round(20 * s);
-            const float btnTop = std::round(11 * s);
-            const D2D1_RECT_F binBox{padR - btnSz, btnTop, padR, btnTop + btnSz};
+            D2D1_RECT_F prevR{}, pageR{}, nextR{}, binBox{};
+            ClipHeaderRects(&prevR, &pageR, &nextR, &binBox);
             if (!m_clipItems.empty() && InRect(binBox, x, y)) { *outHdr = 2; return; }
-            if (x >= padL && x <= padR && y >= listTop) {
+            if (ClipMaxScroll() > 0) {
+                if (InRect(prevR, x, y)) { *outHdr = 3; return; }
+                if (InRect(nextR, x, y)) { *outHdr = 4; return; }
+            }
+            const float rowR = ClipRowRightEdge();
+            if (x >= padL && x <= rowR && y >= listTop) {
                 const float rowH = std::round(28 * s);
                 const float gap = std::round(5 * s);
                 const int idx = (int)std::floor((y - listTop) / (rowH + gap));
-                if (idx >= 0 && idx < 4 && m_clipScroll + idx < (int)m_clipItems.size()) {
+                if (idx >= 0 && idx < kClipCap && m_clipScroll + idx < (int)m_clipItems.size()) {
                     const float ry0 = listTop + idx * (rowH + gap);
                     if (y <= ry0 + rowH) {
                         *outRow = idx;
-                        *outRm = (x >= padR - std::round(26 * s));
+                        *outRm = (x >= rowR - std::round(26 * s));
                     }
                 }
             }
@@ -80937,6 +81247,19 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
                 m_clipScroll = 0;
                 return true;
             }
+            if (hdr == 3 || hdr == 4) {
+                const int maxOff = ClipMaxScroll();
+                if (maxOff <= 0) return false;
+                const int curPage = ClipCurrentPage();
+                const int targetPage =
+                    std::clamp(curPage + (hdr == 4 ? 1 : -1), 0, ClipPageCount() - 1);
+                const int nextScroll = std::min(maxOff, targetPage * kClipCap);
+                if (nextScroll != m_clipScroll) {
+                    m_clipScroll = nextScroll;
+                    return true;
+                }
+                return false;
+            }
             if (row >= 0 && m_clipScroll + row < (int)m_clipItems.size()) {
                 const uint64_t id = m_clipItems[m_clipScroll + row].id;
                 if (rm) {
@@ -81089,6 +81412,36 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
         m_artBloomGrad->SetRadiusY(h * 1.18f);
         m_artBloomGrad->SetOpacity(opacity);
         return m_artBloomGrad.get();
+    }
+
+    ID2D1LinearGradientBrush* EnsureShimmerBrush(ID2D1RenderTarget* target,
+                                                 D2D1_POINT_2F p0,
+                                                 D2D1_POINT_2F p1,
+                                                 float opacity) {
+        if (!target || opacity <= 0.001f) return nullptr;
+        if (!m_shimmerGrad) {
+            const D2D1_GRADIENT_STOP stops[5] = {
+                {0.00f, {1.0f, 1.0f, 1.0f, 0.00f}},
+                {0.25f, {1.0f, 1.0f, 1.0f, 0.16f}},
+                {0.50f, {1.0f, 1.0f, 1.0f, 1.00f}},
+                {0.75f, {1.0f, 1.0f, 1.0f, 0.16f}},
+                {1.00f, {1.0f, 1.0f, 1.0f, 0.00f}},
+            };
+            winrt::com_ptr<ID2D1GradientStopCollection> coll;
+            if (FAILED(target->CreateGradientStopCollection(stops, 5, coll.put())) || !coll) {
+                return nullptr;
+            }
+            if (FAILED(target->CreateLinearGradientBrush(
+                    D2D1::LinearGradientBrushProperties({0, 0}, {1, 0}),
+                    coll.get(), m_shimmerGrad.put()))) {
+                m_shimmerGrad = nullptr;
+                return nullptr;
+            }
+        }
+        m_shimmerGrad->SetStartPoint(p0);
+        m_shimmerGrad->SetEndPoint(p1);
+        m_shimmerGrad->SetOpacity(opacity);
+        return m_shimmerGrad.get();
     }
 
     void EnsureButtonGeometries(ID2D1RenderTarget* target) {
@@ -81400,6 +81753,7 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
     ID2D1Bitmap* m_prevArtBrushSrc = nullptr;
     UINT m_loadedArtSerial = 0;
     winrt::com_ptr<ID2D1RadialGradientBrush> m_artBloomGrad, m_prevArtBloomGrad;
+    winrt::com_ptr<ID2D1LinearGradientBrush> m_shimmerGrad;
     D2D1_COLOR_F m_artBloomColor{};
     bool m_artBloomValid = false;
     winrt::com_ptr<IDWriteTextLayout> m_cachedTitleLayout;
@@ -81423,6 +81777,8 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
     float m_artHover = 0.0f;
     int m_artWheelAccum = 0;
     double m_artWheelAt = 0.0, m_artWheelSkippedAt = -10.0;
+    double m_skipPendingAt = 0.0, m_skipWaveStart = 0.0;
+    float m_skipPendingAlpha = 0.0f;
     float m_btnPress[3]{};
     D2D1_RECT_F m_artRect{}, m_titleRect{}, m_artistRect{}, m_albumRect{}, m_sourceRect{};
     D2D1_RECT_F m_elRect{}, m_remRect{}, m_barRect{}, m_scrubHitRect{};
@@ -81441,6 +81797,9 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
     std::vector<ClipCore::ClipItem> m_clipItems;
     uint64_t m_clipRev = 0;
     int m_clipScroll = 0;
+    bool m_clipBarHover = false;
+    bool m_clipBarDragging = false;
+    float m_clipBarGrabOffset = 0.0f;
     uint64_t m_clipFlashId = 0;
     double m_clipFlashUntil = 0.0;
     std::vector<std::pair<uint64_t, winrt::com_ptr<ID2D1Bitmap>>> m_clipThumbs;
