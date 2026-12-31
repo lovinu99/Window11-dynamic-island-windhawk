@@ -1,8 +1,8 @@
 // ==WindhawkMod==
 // @id              window-island
 // @name            Window Island — Mac Island & Dock Fork
-// @description     Fork of Mac Island & Dock by caliberda (https://github.com/cesarkali, https://island.caliberda.com.br), with taskbar patterns by m417z (ramensoftware/windhawk-mods). Single-engine Windhawk mod: unified Island block, 7-tab Dashboard carousel (Media with disc spin & art bloom, Transfers, Multi-GPU Hardware Monitor, File Tray, Clipboard, Bluetooth, QuickStrip), smooth spring tab scrolling & slim right pagination rail, native HUD & CapsLock/popup events, macOS-style Dock & Transparent Taskbar, plus RAM/CPU/handle optimizations with zero visual loss.
-// @version         3.5.0
+// @description     Fork of Mac Island & Dock by caliberda (https://github.com/cesarkali, https://island.caliberda.com.br), with taskbar patterns by m417z (ramensoftware/windhawk-mods). Single-engine Windhawk mod: 7-tab Island (Media with disc spin & art bloom, Transfers, Multi-GPU Hardware Monitor, File Tray, Clipboard, Bluetooth, QuickStrip), collapsible Extend Island bar, and Apple-style Dynamic Island morphing smoothly with track changes & unified popups, macOS-style Dock & Transparent Taskbar, plus RAM/CPU/handle optimizations with zero visual loss.
+// @version         3.6.0
 // @author          lovinu99
 // @include         windhawk.exe
 // @include         explorer.exe
@@ -46,7 +46,7 @@ Please support and credit the original authors when sharing or building upon thi
 
 ## Key Features
 - **Single-engine Island block**: unified top island with shared runtime resources and a macOS-style Windows 11 dock.
-- **7-tab Dashboard carousel**: Media (disc spin & art bloom), Transfers, Multi-GPU Hardware Monitor, File Tray, Clipboard, Bluetooth, QuickStrip — smooth spring tab scrolling & slim right pagination rail.
+- **Island, Extend Island & Dynamic Island**: Media (disc spin & art bloom), Transfers, Multi-GPU Hardware Monitor, File Tray, Clipboard, Bluetooth, QuickStrip — collapses into an Apple-style Dynamic Island that morphs smoothly with track changes & unified popups, plus configurable toggle styles (detached button, ghost icon, right rail) for Extend Island.
 - **Native HUD & popups**: CapsLock/popup event triggers.
 - **macOS-style Dock & Transparent Taskbar**: animations, magnification, bouncing, slide effects.
 - **Optimizations**: zero-visual-loss RAM/CPU/handle reductions — shared factories, caches, and a single event-driven media thread.
@@ -9464,6 +9464,19 @@ struct {
     // Scrolling the mouse wheel over the Media tab's cover art switches tracks
     // (scroll up = next, scroll down = previous).
     bool islandMediaCoverWheel;
+    // Unified Dynamic Island collapsed pill settings.
+    bool islandCollapsedPill;
+    int islandCollapsedPillMode;
+    int islandCollapsedPillPos;
+    int islandCollapsedPillExpand;
+    int islandDynamicPillSize;
+    int islandDynamicPillAnimSpeed;
+    int islandDynamicPillMargin;
+    int islandCollapseDelay;
+    int islandDynamicPillHideTimeout;
+    int islandDynamicPillDateFormat;
+    bool islandDynamicPillFullscreen;
+    int islandTopBarToggleStyle;
 } g_settings;
 
 // The island's colors: its background, and its foreground (texts, icons and
@@ -27110,6 +27123,8 @@ void StartIslandAnimation();
 // IslandThreadProc; also from a modal loop, see kPanelModalFramesTimerId).
 void RunIslandFrames();
 void StartPanelAnimation(Island* owner);
+void NotifyUnifiedClusterMouseLeave();
+bool ClockShowsSeconds();
 // How many times frames were asked for (see StartIslandAnimation): an open
 // panel draws itself again on the next frame after one (see Panel::Animate).
 unsigned long long g_frameRequests = 0;
@@ -27121,6 +27136,22 @@ unsigned long long g_frameRequests = 0;
 // and a bright edge. Each glass is a window of its own right under the
 // island's (or a panel's) window, drawn by Windows from composition visuals:
 // screenshots and recordings see it.
+
+// Opt out of Windows 11 DWM transition animations, corner rounding, and
+// system window borders on custom-drawn WS_POPUP layered/glass HWNDs so no
+// outer square frame ever flashes during open/close morphs.
+inline void DisablePopupDwmChrome(HWND hwnd) {
+    if (!hwnd) return;
+    const BOOL noTrans = TRUE;
+    DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED,
+                          &noTrans, sizeof(noTrans));
+    const DWM_WINDOW_CORNER_PREFERENCE noRound = DWMWCP_DONOTROUND;
+    DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE,
+                          &noRound, sizeof(noRound));
+    const COLORREF noBorder = DWMWA_COLOR_NONE;
+    DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR,
+                          &noBorder, sizeof(noBorder));
+}
 
 // A glass's shape, in its window's coordinates: a rounded rectangle, or a
 // notch (see NotchGeometry) when `shoulder` isn't negative.
@@ -28129,8 +28160,11 @@ class GlassLayer {
     void Hide();
     void Destroy();
     // Drawn on the screen with what's behind: the owner leaves its own
-    // background out then.
-    bool Shown() const { return m_visible; }
+    // background out then. Wait until Composition has staged the rounded clip
+    // at 0 alpha so SWP_SHOWWINDOW never flashes a square rectangle on Win11.
+    bool Shown() const { return m_visible && m_stagedFrames >= 2; }
+    int StageState() const { return m_visible ? m_stagedFrames : 0; }
+    HWND Window() const { return m_visible ? m_hwnd : nullptr; }
     // Right under its owner again (it was put on top of the others).
     void FollowOwner();
 
@@ -28229,6 +28263,7 @@ class GlassLayer {
     POINT m_position{};
     SIZE m_size{};
     bool m_visible = false;
+    int m_stagedFrames = 0;
     // The g_glassGeneration its window was made for.
     unsigned m_generation = 0;
     // When Windows last refused its blur to the window (see ShowBlurred):
@@ -28359,6 +28394,17 @@ void GlassLayer::ShowBlurred(HWND owner,
                              POINT position,
                              SIZE size,
                              const std::vector<GlassShape>& shapes) {
+    bool anyVisible = false;
+    for (const GlassShape& s : shapes) {
+        if (s.opacity > 0.004f) {
+            anyVisible = true;
+            break;
+        }
+    }
+    if (!anyVisible) {
+        Hide();
+        return;
+    }
     GlassComposition* parts = GlassCompositionParts();
     if (!parts) {
         Hide();
@@ -28382,7 +28428,9 @@ void GlassLayer::ShowBlurred(HWND owner,
             Hide();
             return;
         }
-        SetLayeredWindowAttributes(m_hwnd, 0, 255, LWA_ALPHA);
+        DisablePopupDwmChrome(m_hwnd);
+        SetLayeredWindowAttributes(m_hwnd, 0, 0, LWA_ALPHA);
+        m_stagedFrames = 0;
         // (A window of an app that isn't from the Store can show Windows'
         // blur of what's behind it only with this.)
         const BOOL hostBackdrop = TRUE;
@@ -28432,9 +28480,22 @@ void GlassLayer::ShowBlurred(HWND owner,
     }
     if (m_light) {
         UpdateShadow(shapes);
+        if (m_shadow) {
+            m_shadow.Opacity(1.0f);
+        }
     }
+    const bool wasVisible = m_visible;
     m_visible = true;
     Place(owner, position, size, moved);
+    if (!wasVisible || m_stagedFrames == 0) {
+        SetLayeredWindowAttributes(m_hwnd, 0, 0, LWA_ALPHA);
+        m_stagedFrames = 1;
+        StartIslandAnimation();
+    } else if (m_stagedFrames == 1) {
+        SetLayeredWindowAttributes(m_hwnd, 0, 255, LWA_ALPHA);
+        m_stagedFrames = 2;
+        StartIslandAnimation();
+    }
 }
 
 winrt::Windows::UI::Composition::CompositionBrush GlassLayer::Backdrop(
@@ -28856,6 +28917,7 @@ void GlassLayer::DestroyWindowParts() {
         DestroyWindow(m_hwnd);
         m_hwnd = nullptr;
     }
+    m_stagedFrames = 0;
 }
 
 void GlassLayer::FollowOwner() {
@@ -28867,11 +28929,23 @@ void GlassLayer::FollowOwner() {
 }
 
 void GlassLayer::Hide() {
-    if (m_hwnd && IsWindowVisible(m_hwnd)) {
-        ShowWindow(m_hwnd, SW_HIDE);
+    for (BlurredShape& v : m_blurred) {
+        if (v.container) {
+            v.container.Opacity(0.0f);
+        }
+    }
+    if (m_shadow) {
+        m_shadow.Opacity(0.0f);
+    }
+    if (m_hwnd) {
+        SetLayeredWindowAttributes(m_hwnd, 0, 0, LWA_ALPHA);
+        if (IsWindowVisible(m_hwnd)) {
+            ShowWindow(m_hwnd, SW_HIDE);
+        }
     }
     m_owner = nullptr;
     m_visible = false;
+    m_stagedFrames = 0;
 }
 
 void GlassLayer::Destroy() {
@@ -29490,6 +29564,10 @@ class Panel {
     // The island it belongs to.
     Island* Owner() const { return m_owner; }
     HWND Window() const { return m_hwnd; }
+    HWND BackmostWindow() const {
+        HWND gw = m_liquid.Window();
+        return (gw && IsWindowVisible(gw)) ? gw : m_hwnd;
+    }
     virtual ~Panel() = default;
     bool Create(ID2D1Factory* factory, IDWriteFactory* dwrite);
     void Destroy();
@@ -29510,6 +29588,8 @@ class Panel {
     void SetStackAnchorY(LONG anchorY);
     void Close();
     bool IsOpen() const { return m_target > 0; }
+    float OpenProgress() const { return (float)std::clamp(m_open, 0.0, 1.0); }
+    void SetMorphToPill(bool on) { m_morphToPill = on; }
     bool IsWindowed() const { return m_windowed; }
     virtual bool WantsImmediateFocus() const { return false; }
     virtual float PreferredRadius() const { return 0.0f; }
@@ -29608,7 +29688,10 @@ class Panel {
     }
     // Over everything, or, out from under a wider pill, right under its
     // island (so it comes out from behind it and goes back behind it).
+    // In Unified Island pill-morph mode, the tab card stays above both the
+    // collapsing top bar and the Dynamic Pill so neither paints over it.
     HWND ZOrderPlace() const {
+        if (m_morphToPill) return HWND_TOPMOST;
         HWND island = IslandWindow(m_owner);
         return m_underIsland && island ? island : HWND_TOPMOST;
     }
@@ -29655,6 +29738,7 @@ class Panel {
     bool m_anchorVisible = false;
     bool m_anchorDown = false;
     bool m_anchorUp = false;
+    bool m_morphToPill = false;
     LONG m_anchorBottomScreen = 0;
     RECT m_anchorScreenRect{};
     // Placed once (then where the user leaves it), over Mica (Windows 11
@@ -30169,6 +30253,7 @@ bool Panel::Create(ID2D1Factory* factory, IDWriteFactory* dwrite) {
     if (!m_hwnd) {
         return false;
     }
+    DisablePopupDwmChrome(m_hwnd);
     SetWindowLongPtr(m_hwnd, GWLP_USERDATA, (LONG_PTR)this);
     m_owner = g_island;
     // Lazy canvas: defer ID2D1DCRenderTarget + HDC allocation until first Open/WarmUp.
@@ -30438,7 +30523,7 @@ void Panel::Open(POINT anchor,
         m_panelScroll.Reset();
         m_shownHeight = ShownHeight();
         m_widthVelocity = m_heightVelocity = 0;
-        m_heightDelay = m_fromPill ? kPanelHeightDelay : 0;
+        m_heightDelay = (m_fromPill && !m_morphToPill) ? kPanelHeightDelay : 0;
     }
 
     m_target = 1;
@@ -30588,8 +30673,10 @@ void Panel::Close() {
         m_target = 0;
         ReleaseInputFocus(true);
         OnClose();
-        // Back behind the island (clicks in it may have brought it over).
-        if (m_underIsland) {
+        // Back behind the island (clicks in it may have brought it over),
+        // except in Unified Island pill-morph mode where the tab card stays
+        // above the collapsing top island / Dynamic Pill.
+        if (m_underIsland && !m_morphToPill) {
             Raise();
         }
         // Clicks go through it while it closes (to the island or what's
@@ -30700,21 +30787,30 @@ bool Panel::Animate(double dt) {
         }
         return false;
     }
+    const double morphDt =
+        m_morphToPill
+            ? (dt * (std::clamp(g_settings.islandDynamicPillAnimSpeed, 50, 200) / 100.0))
+            : dt;
     bool moving;
     if (m_target > 0) {
+        const double openSecX =
+            m_morphToPill ? (kPanelWidthSeconds * 0.92) : (kPanelWidthSeconds * 0.9);
+        const double openSecY =
+            m_morphToPill ? (kPanelWidthSeconds * 0.92) : (kPanelHeightSeconds * 0.9);
+        const double openDamp = m_morphToPill ? 0.90 : kPanelOpenDamping;
         const bool sideways =
-            SpringTowards(m_openX, m_velocityX, 1, kPanelWidthSeconds * 0.9,
-                          dt, kPanelOpenDamping);
+            SpringTowards(m_openX, m_velocityX, 1, openSecX,
+                          morphDt, openDamp);
         bool downwards = true;
         // (Without animations, down in the same frame as sideways: waiting
         // showed it as the pill stretched to the sides for a few frames.)
         if (m_heightDelay > 0 && AnimationLevel() < 2) {
-            m_heightDelay -= dt;
+            m_heightDelay -= morphDt;
         } else {
             m_heightDelay = 0;
             downwards = SpringTowards(m_open, m_velocity, 1,
-                                      kPanelHeightSeconds * 0.9, dt,
-                                      kPanelOpenDamping);
+                                      openSecY, morphDt,
+                                      openDamp);
         }
         const bool hoverFading = m_hoverFades.Animate(dt);
         const bool pulsing = SpringDecoration(
@@ -30745,21 +30841,20 @@ bool Panel::Animate(double dt) {
     } else {
         m_idleMotion = false;
         m_heightDelay = 0;
-        // Up first, then in from the sides once its contents have faded
-        // (see Render): one wider than the pill keeps its width while they
-        // show, rather than its sides being cut off.
+        // Up first, then in from the sides once its contents have faded;
+        // when morphing directly into the Dynamic Pill, shrink both axes smoothly
+        // together so the card glides right back into the pill silhouette.
         const bool downwards = SpringTowards(m_open, m_velocity, 0,
-                                             kPanelCloseSeconds, dt);
+                                             kPanelCloseSeconds, morphDt);
         bool sideways = false;
-        if (m_open <= kPanelContentsFrom) {
+        if (m_morphToPill || m_open <= kPanelContentsFrom) {
             sideways = SpringTowards(m_openX, m_velocityX, 0,
-                                     kPanelCloseSeconds, dt);
+                                     kPanelCloseSeconds, morphDt);
         } else {
             m_velocityX = 0;
         }
-        // Once the closing fade reaches 0 (m_open <= 0.14), finish immediately
-        // so no residual pill-sized ghost rectangle lingers while the island hides.
-        if (m_open <= 0.14) {
+        const double finishAt = m_morphToPill ? 0.06 : 0.14;
+        if (m_open <= finishAt) {
             m_open = 0;
             m_openX = 0;
             m_velocity = 0;
@@ -30886,7 +30981,7 @@ void Panel::Render() {
         std::round(18 * m_scale) +
         0.08f * std::fabs(panel.bottom - m_source.bottom);
     const float topMargin =
-        m_direction != Direction::Down
+        (m_direction != Direction::Down || m_morphToPill || !m_underIsland)
             ? margin + 0.08f * std::fabs(panel.top - m_source.top)
             : 2;
     POINT windowPosition{
@@ -30926,9 +31021,11 @@ void Panel::Render() {
     const D2D1_RECT_F rawFrom = local(m_source);
     const D2D1_RECT_F to = local(panel);
     // When closing, collapse toward a compact point tucked under the anchor
-    // center instead of morphing back into a full pill-sized black rectangle.
+    // center instead of morphing back into a full pill-sized black rectangle —
+    // EXCEPT when morphing directly back into the collapsed Dynamic Island Pill,
+    // where keeping rawFrom makes the card glide cleanly back into the pill rect.
     D2D1_RECT_F from = rawFrom;
-    if (m_target <= 0.0) {
+    if (m_target <= 0.0 && !m_morphToPill) {
         const float cx = (to.left + to.right) * 0.5f;
         const float halfW = std::min((rawFrom.right - rawFrom.left) * 0.18f,
                                      std::round(28.0f * m_scale));
@@ -30961,13 +31058,23 @@ void Panel::Render() {
     // Smooth window-level opacity: dissolves cleanly to 0 before reaching the
     // collapsed origin on hide so no dark ghost shape ever flashes behind the pill.
     float windowFade = 1.0f;
-    if (m_target <= 0.0) {
+    if (m_morphToPill) {
+        if (m_target <= 0.0) {
+            const float cf = std::clamp((progress - 0.06f) / 0.24f, 0.0f, 1.0f);
+            windowFade = cf * cf * (3.0f - 2.0f * cf);
+        } else {
+            windowFade = std::clamp(progress * 4.5f, 0.0f, 1.0f);
+        }
+    } else if (m_target <= 0.0) {
         const float cf = std::clamp((progress - 0.14f) / 0.58f, 0.0f, 1.0f);
         windowFade = cf * cf * (3.0f - 2.0f * cf);
     } else {
         windowFade = std::clamp(progress * 2.8f, 0.0f, 1.0f);
     }
-    const float fromRadius = (from.bottom - from.top) / 2 * PanelCornerShare();
+    const float fromRadius =
+        (m_morphToPill || m_fromPill)
+            ? ((from.bottom - from.top) * 0.5f)
+            : ((from.bottom - from.top) / 2 * PanelCornerShare());
     const float customRadius = PreferredRadius();
     const float toRadius =
         (customRadius > 0.0f ? customRadius
@@ -30987,9 +31094,10 @@ void Panel::Render() {
     brush.copy_from(m_canvas.SolidBrush(
         overLiquid ? D2D1::ColorF(0, 0, 0, 1.0f / 255) : Bg(1)));
     if (!overLiquid) {
-        DrawI1SoftShadow(target, brush.get(), shape, radius, m_scale,
-                         std::clamp(progress * 1.4f, 0.0f, 1.0f),
-                         m_direction != Direction::Down);
+        DrawI1SoftShadow(
+            target, brush.get(), shape, radius, m_scale,
+            std::clamp(progress * 1.4f, 0.0f, 1.0f),
+            m_direction != Direction::Down || m_morphToPill || !m_underIsland);
         brush->SetColor(Bg(1));
     }
     target->FillRoundedRectangle({shape, radius, radius}, brush.get());
@@ -31056,12 +31164,12 @@ void Panel::Render() {
                                                          1.0f)));
 
     m_canvas.End(m_hwnd, windowPosition, m_placing ? 0.0f : windowFade);
-    if (liquid) {
+    if (liquid && !m_placing && windowFade > 0.005f) {
         GlassShape glass;
         glass.rect = shape;
         glass.radius = radius;
         glass.tint = Bg(GlassTint(LiquidPanelTint()));
-        glass.opacity = m_placing ? 0.0f : windowFade;
+        glass.opacity = windowFade;
         m_liquid.Show(m_hwnd, windowPosition, windowSize, {glass});
         // (Gone: drawn again with its own background, as the island.)
         if (overLiquid && !m_liquid.Shown()) {
@@ -31506,6 +31614,9 @@ LRESULT Panel::HandleMessage(HWND hWnd, UINT msg, WPARAM wParam,
             }
             if (TrackScrollSpot(nullptr)) {
                 redraw = true;
+            }
+            if (!m_windowed) {
+                NotifyUnifiedClusterMouseLeave();
             }
             break;
 
@@ -41763,6 +41874,20 @@ enum class IslandPref {
     // Mouse wheel over the Media tab cover art switches tracks
     // (islandMediaCoverWheel).
     MediaCoverWheel,
+    // Unified Dynamic Island collapsed pill toggle, default display mode,
+    // screen position, and expand trigger (hover vs click).
+    CollapsedPill,
+    CollapsedPillMode,
+    CollapsedPillPos,
+    CollapsedPillExpand,
+    DynamicPillSize,
+    DynamicPillAnimSpeed,
+    DynamicPillMargin,
+    CollapseDelay,
+    DynamicPillDateFormat,
+    DynamicPillFullscreen,
+    TopBarToggleStyle,
+    DynamicPillHideTimeout,
 };
 
 struct IslandPrefInfo {
@@ -42414,7 +42539,7 @@ const IslandPrefInfo kIslandPrefs[] = {
     {IslandPref::PetLineShift, L"islandPetLineShift", 0xE74B,
      L"Her height on the hidden island", L"Altura dela na ilha escondida"},
     {IslandPref::DefaultPanel, L"islandDefaultPanel", 0xE8A9,
-     L"Auto-open dashboard below pill", L"Abrir dashboard sob a pílula"},
+     L"Enable Island", L"Ativar ilha"},
     {IslandPref::Carousel, L"islandCarousel", 0xE8AB,
      L"Carousel dots & wheel tab switch", L"Alternar abas por roda e pontos"},
     {IslandPref::TrackHud, L"islandTrackHud", 0xE8D6,
@@ -42450,19 +42575,19 @@ const IslandPrefInfo kIslandPrefs[] = {
     {IslandPref::NoticeInputMethod, L"islandNoticeInputMethod", 0xE774,
      L"Keyboard language switched", L"Idioma do teclado alterado"},
     {IslandPref::DefaultPanelGap, L"islandDefaultPanelGap", 0xE74B,
-     L"Distance below top anchor", L"Distância abaixo da âncora"},
+     L"Extend Island spacing", L"Espaçamento do Extend Island"},
     {IslandPref::HudOffsetY, L"islandHudOffsetY", 0xE74A,
      L"Popup vertical offset", L"Posição vertical do popup"},
     {IslandPref::HudDuration, L"islandHudDuration", 0xE916,
      L"Popup duration", L"Duração do popup"},
     {IslandPref::DefaultPanelSize, L"islandDefaultPanelSize", 0xE8A3,
-     L"Dashboard size", L"Tamanho do dashboard"},
+     L"Island size", L"Tamanho da ilha"},
     {IslandPref::DefaultPanelStayOpen, L"islandDefaultPanelStayOpen", 0xE718,
-     L"Keep dashboard open with pill",
-     L"Manter dashboard aberto com a pílula"},
+     L"Keep Island always open",
+     L"Manter a ilha sempre aberta"},
     {IslandPref::SurfaceShadow, L"islandSurfaceShadow", 0xE81E,
-     L"Elevated shadow & depth (island & dashboard)",
-     L"Sombra elevada e profundidade (ilha e dashboard)"},
+     L"Elevated shadow & depth (Island)",
+     L"Sombra elevada e profundidade (Ilha)"},
     {IslandPref::QuickStripGrid, L"islandQuickStripGrid", 0xF0E2,
      L"QuickStrip grid", L"Grade do QuickStrip"},
     {IslandPref::QuickStripRows, L"islandQuickStripRows", 0xF0E2,
@@ -42489,6 +42614,41 @@ const IslandPrefInfo kIslandPrefs[] = {
     {IslandPref::MediaCoverWheel, L"islandMediaCoverWheel", 0xE893,
      L"Scroll on cover art to switch tracks",
      L"Rolar na capa para trocar de música"},
+    {IslandPref::CollapsedPill, L"islandCollapsedPill", 0xE8A1,
+     L"Enable Dynamic Island",
+     L"Ativar Dynamic Island"},
+    {IslandPref::CollapsedPillMode, L"islandCollapsedPillMode", 0xE7F4,
+     L"Default Dynamic Island display",
+     L"Exibição padrão da Dynamic Island"},
+    {IslandPref::CollapsedPillPos, L"islandCollapsedPillPos", 0xE81E,
+     L"Dynamic Island position",
+     L"Posição da Dynamic Island"},
+    {IslandPref::CollapsedPillExpand, L"islandCollapsedPillExpand", 0xE962,
+     L"Open Island from Dynamic Island",
+     L"Abrir Island pela Dynamic Island"},
+    {IslandPref::DynamicPillSize, L"islandDynamicPillSize", 0xE8A3,
+     L"Dynamic Island size", L"Tamanho da Dynamic Island"},
+    {IslandPref::DynamicPillAnimSpeed, L"islandDynamicPillAnimSpeed", 0xE916,
+     L"Dynamic Island animation speed",
+     L"Velocidade de animação da Dynamic Island"},
+    {IslandPref::DynamicPillMargin, L"islandDynamicPillMargin", 0xE9A6,
+     L"Dynamic Island edge margin",
+     L"Margem da Dynamic Island"},
+    {IslandPref::CollapseDelay, L"islandCollapseDelay", 0xE916,
+     L"Island auto-collapse delay",
+     L"Tempo para recolher a Island"},
+    {IslandPref::DynamicPillDateFormat, L"islandDynamicPillDateFormat", 0xE787,
+     L"Dynamic Island date format",
+     L"Formato de data da Dynamic Island"},
+    {IslandPref::DynamicPillFullscreen, L"islandDynamicPillFullscreen", 0xE740,
+     L"Show Dynamic Island in fullscreen & games",
+     L"Mostrar Dynamic Island em tela cheia e jogos"},
+    {IslandPref::TopBarToggleStyle, L"islandTopBarToggleStyle", 0xE70D,
+     L"Extend Island toggle style",
+     L"Estilo do botão do Extend Island"},
+    {IslandPref::DynamicPillHideTimeout, L"islandDynamicPillHideTimeout", 0xE7B3,
+     L"Dynamic Island edge-hide timeout",
+     L"Tempo para ocultar Dynamic Island na borda"},
 };
 
 // The groups of items on the pill, which can be put in another order in the
@@ -43580,6 +43740,27 @@ constexpr int kDefaultPanelSizeMin = 70;
 constexpr int kDefaultPanelSizeMax = 150;
 constexpr int kDefaultPanelSizeDefault = 100;
 constexpr int kDefaultPanelSizeStep = 5;
+// Dynamic Pill size (%), animation speed (%), edge margin (px), and auto-collapse delay (0.1s).
+constexpr int kDynamicPillSizeMin = 60;
+constexpr int kDynamicPillSizeMax = 150;
+constexpr int kDynamicPillSizeDefault = 100;
+constexpr int kDynamicPillSizeStep = 5;
+constexpr int kDynamicPillAnimSpeedMin = 50;
+constexpr int kDynamicPillAnimSpeedMax = 200;
+constexpr int kDynamicPillAnimSpeedDefault = 100;
+constexpr int kDynamicPillAnimSpeedStep = 10;
+constexpr int kDynamicPillMarginMin = 0;
+constexpr int kDynamicPillMarginMax = 48;
+constexpr int kDynamicPillMarginDefault = 10;
+constexpr int kDynamicPillMarginStep = 2;
+constexpr int kCollapseDelayMin = 1;
+constexpr int kCollapseDelayMax = 20;
+constexpr int kCollapseDelayDefault = 3;
+constexpr int kCollapseDelayStep = 1;
+constexpr int kDynamicPillHideTimeoutMin = 0;
+constexpr int kDynamicPillHideTimeoutMax = 60;
+constexpr int kDynamicPillHideTimeoutDefault = 0;
+constexpr int kDynamicPillHideTimeoutStep = 1;
 // QuickStrip grid presets (columns x rows per page inside the locked dashboard).
 struct QuickStripGridPreset {
     int cols;
@@ -43921,6 +44102,10 @@ enum ChoiceId {
     kChoiceBannerTime,
     // HUD popups (Volume, Brightness, CapsLock, TrackChange, events): size.
     kChoiceHudSize,
+    // Dynamic Island collapsed pill: default content, screen position, expand trigger.
+    kChoiceCollapsedPillMode,
+    kChoiceCollapsedPillPos,
+    kChoiceCollapsedPillExpand,
     // QuickStrip tile grid (columns x rows per page).
     kChoiceQuickStripGrid,
     // How many files the shelf keeps (islandShelfLimit).
@@ -43958,6 +44143,9 @@ enum ChoiceId {
     // islandAiPillShows).
     kChoiceAiPillLimit,
     kChoiceAiPillShows,
+    // Dynamic Pill date format & Island top-bar toggle button placement style.
+    kChoiceDynamicPillDateFormat,
+    kChoiceTopBarToggleStyle,
     kChoiceCount
 };
 
@@ -44116,6 +44304,16 @@ int ChoiceCount(int id) {
         case kChoiceBannerSize:
         case kChoiceHudSize:
             return (int)std::size(kBannerSizes);
+        case kChoiceCollapsedPillMode:
+            return 8;
+        case kChoiceCollapsedPillPos:
+            return 6;
+        case kChoiceCollapsedPillExpand:
+            return 2;
+        case kChoiceDynamicPillDateFormat:
+            return 5;
+        case kChoiceTopBarToggleStyle:
+            return 3;
         case kChoiceQuickStripGrid:
             return (int)std::size(kQuickStripGridPresets);
         case kChoiceBannerTime:
@@ -44290,6 +44488,43 @@ std::wstring ChoiceOption(int id, int index) {
         case kChoiceHudSize:
             return kBannerSizeNames[std::clamp(
                 index, 0, (int)std::size(kBannerSizeNames) - 1)];
+        case kChoiceCollapsedPillMode:
+            switch (std::clamp(index, 0, 7)) {
+                case 0: return Tr(L"Auto (Dynamic Island)", L"Automático (Ilha Dinâmica)");
+                case 1: return Tr(L"Clock & Date", L"Relógio e Data");
+                case 2: return Tr(L"Now Playing", L"Música");
+                case 3: return Tr(L"Weather", L"Clima");
+                case 4: return Tr(L"System (CPU / RAM)", L"Sistema (CPU / RAM)");
+                case 5: return Tr(L"Battery", L"Bateria");
+                case 6: return Tr(L"Timer & Focus", L"Timer e Foco");
+                default: return Tr(L"Minimal (iOS Notch)", L"Minimalista");
+            }
+        case kChoiceCollapsedPillPos:
+            switch (std::clamp(index, 0, 5)) {
+                case 0: return Tr(L"Top center", L"Topo centro");
+                case 1: return Tr(L"Top left", L"Topo esquerda");
+                case 2: return Tr(L"Top right", L"Topo direita");
+                case 3: return Tr(L"Bottom center", L"Base centro");
+                case 4: return Tr(L"Bottom left", L"Base esquerda");
+                default: return Tr(L"Bottom right", L"Base direita");
+            }
+        case kChoiceCollapsedPillExpand:
+            return index == 0 ? Tr(L"Hover", L"Passar o mouse")
+                              : Tr(L"Click", L"Clicar");
+        case kChoiceDynamicPillDateFormat:
+            switch (std::clamp(index, 0, 4)) {
+                case 0: return Tr(L"Short (Tue 31)", L"Curto (Ter 31)");
+                case 1: return Tr(L"Numeric (31/12)", L"Numérico (31/12)");
+                case 2: return Tr(L"Month & day (Dec 31)", L"Mês e dia (31 Dez)");
+                case 3: return Tr(L"Full weekday (Tuesday 31)", L"Dia completo (Terça 31)");
+                default: return Tr(L"Hidden (Time only)", L"Oculto (Só hora)");
+            }
+        case kChoiceTopBarToggleStyle:
+            switch (std::clamp(index, 0, 2)) {
+                case 0: return Tr(L"Detached button", L"Botão externo");
+                case 1: return Tr(L"Ghost icon (top-right)", L"Ícone fantasma (topo direito)");
+                default: return Tr(L"Right rail (above dots)", L"Barra direita (acima dos pontos)");
+            }
         case kChoiceQuickStripGrid:
             return kQuickStripGridPresets[std::clamp(
                 index, 0, (int)std::size(kQuickStripGridPresets) - 1)].label;
@@ -44609,6 +44844,16 @@ int ChoiceValue(int id) {
             return g_settings.islandBannerPlace;
         case kChoiceHudSize:
             return g_settings.islandHudSize;
+        case kChoiceCollapsedPillMode:
+            return g_settings.islandCollapsedPillMode;
+        case kChoiceCollapsedPillPos:
+            return g_settings.islandCollapsedPillPos;
+        case kChoiceCollapsedPillExpand:
+            return g_settings.islandCollapsedPillExpand;
+        case kChoiceDynamicPillDateFormat:
+            return g_settings.islandDynamicPillDateFormat;
+        case kChoiceTopBarToggleStyle:
+            return g_settings.islandTopBarToggleStyle;
         case kChoiceQuickStripGrid:
             return g_settings.islandQuickStripGrid;
         case kChoiceTrayStyle:
@@ -44766,6 +45011,16 @@ bool ChoiceDisabled(int id) {
         case kChoiceHudSize:
         case kChoiceQuickStripGrid:
             return false;
+        case kChoiceCollapsedPillMode:
+        case kChoiceCollapsedPillPos:
+        case kChoiceDynamicPillDateFormat:
+            return !g_settings.islandDefaultPanel || !g_settings.islandCollapsedPill;
+        case kChoiceCollapsedPillExpand:
+            return !g_settings.islandDefaultPanel ||
+                   !g_settings.islandCollapsedPill ||
+                   g_settings.islandDefaultPanelStayOpen;
+        case kChoiceTopBarToggleStyle:
+            return !g_settings.islandDefaultPanel;
         case kChoiceShelfLimit:
             return !g_settings.islandShelf;
         case kChoiceAiPillLimit:
@@ -44910,7 +45165,7 @@ void SetCustomColor(int color, int value);
 // playing title's width, 12 the pill's height, 13 its corners, 14 the room at
 // its ends, 15 the edge around, 16 the glass's blur, 17 the tray grid's
 // columns, 18 the visualizer's sensitivity, 19 the texts' size).
-constexpr int kIslandSliderCount = 37;
+constexpr int kIslandSliderCount = 42;
 // (An improvement's slider, see m35lib.add_slider.)
 constexpr int kSliderPetRoom = 30;
 // Faísca's place on the hidden island (islandPetLineShift, px).
@@ -44924,6 +45179,13 @@ constexpr int kSliderHudDuration = 34;
 constexpr int kSliderDefaultPanelSize = 35;
 // Minimum track duration filter for music change popups (islandTrackMinDuration, seconds).
 constexpr int kSliderTrackMinDuration = 36;
+// Dynamic Pill size (%), animation speed (%), edge margin (px), auto-collapse timeout (0.1s),
+// and edge-hide inactivity timeout (seconds, 0 = always visible).
+constexpr int kSliderDynamicPillSize = 37;
+constexpr int kSliderDynamicPillAnimSpeed = 38;
+constexpr int kSliderDynamicPillMargin = 39;
+constexpr int kSliderCollapseDelay = 40;
+constexpr int kSliderDynamicPillHideTimeout = 41;
 // The media sliders: the pill's media buttons' size and the media
 // panel's (%, see kMediaBigMin).
 constexpr int kSliderMediaButtons = 23;
@@ -46853,9 +47115,12 @@ class ControlPanel : public Panel {
         AppPlaceAdd,     // An open app to give a place (its index).
         AppItemChip,     // An app's icon to show or hide (see m_appItemChips).
         LyricsAppChip,   // An app's lyrics on or off (its LyricsApps index).
-        CarouselTabToggle,  // Default panel tab on/off (row index 0..5).
-        CarouselTabUp,      // Move default panel tab up (row index 0..5).
-        CarouselTabDown,    // Move default panel tab down (row index 0..5).
+        CarouselTabToggle,  // Default panel tab on/off (row index 0..6).
+        CarouselTabUp,      // Move default panel tab up (row index 0..6).
+        CarouselTabDown,    // Move default panel tab down (row index 0..6).
+        DpItemToggle,       // Dynamic Pill priority item on/off (row index 0..7).
+        DpItemUp,           // Move Dynamic Pill priority item up (row index 0..7).
+        DpItemDown,         // Move Dynamic Pill priority item down (row index 0..7).
         OverlayStackUp,     // Move vertical stack item up (row index 1..2).
         OverlayStackDown,   // Move vertical stack item down (row index 1..2).
         OverlayStackGapDec, // Decrease stack item spacing (row index 0..2).
@@ -47139,6 +47404,21 @@ class ControlPanel : public Panel {
         if (slider == kSliderTrackMinDuration) {
             return !g_settings.islandTrackHud && !g_settings.islandSongNotice;
         }
+        if (slider == kSliderDefaultPanelSize ||
+            slider == kSliderDefaultPanelGap) {
+            return !g_settings.islandDefaultPanel;
+        }
+        if (slider == kSliderDynamicPillSize ||
+            slider == kSliderDynamicPillAnimSpeed ||
+            slider == kSliderDynamicPillMargin) {
+            return !g_settings.islandDefaultPanel || !g_settings.islandCollapsedPill;
+        }
+        if (slider == kSliderCollapseDelay ||
+            slider == kSliderDynamicPillHideTimeout) {
+            return !g_settings.islandDefaultPanel ||
+                   !g_settings.islandCollapsedPill ||
+                   g_settings.islandDefaultPanelStayOpen;
+        }
         // (The speed with the animated neon only.)
         if (slider == kSliderViceSpeed) {
             return !ViceThemeOn() || !g_settings.islandViceFlow;
@@ -47259,6 +47539,10 @@ class ControlPanel : public Panel {
                 (!g_settings.islandAutoHide || notches)) ||
                (pref == IslandPref::HideClockEdge && !g_settings.islandBar &&
                 (!g_settings.islandAutoHide || notches)) ||
+               ((pref == IslandPref::DynamicPillFullscreen ||
+                 pref == IslandPref::DefaultPanelStayOpen) &&
+                (!g_settings.islandDefaultPanel ||
+                 !g_settings.islandCollapsedPill)) ||
                ((pref == IslandPref::BarClear ||
                  pref == IslandPref::BarClearDesktop) &&
                 (GetIslandPref(IslandPref::Bar) != 1 ||
@@ -47793,6 +48077,8 @@ class ControlPanel : public Panel {
         Setup,
         // Default panel (carousel) tabs: toggle on/off and reorder.
         CarouselTabs,
+        // Dynamic Pill display priority order: toggle on/off and reorder.
+        DynamicPillItems,
         // Vertical overlay stack: order and per-item spacing.
         OverlayStack
     };
@@ -48034,7 +48320,7 @@ class ControlPanel : public Panel {
         {(int)IslandPref::HideWindowsBanners, IslandPref::Banner},
         {(int)IslandPref::BannerMinimized, IslandPref::Banner},
         {(int)IslandPref::WebPictures, IslandPref::Banner},
-        {(int)IslandPref::DefaultPanelStayOpen, IslandPref::DefaultPanel},
+        {(int)IslandPref::CollapsedPill, IslandPref::DefaultPanel},
     };
     // The option one of kOptionNeeds waits for, or -1.
     static int NeededOption(int index) {
@@ -48433,6 +48719,7 @@ class ControlPanel : public Panel {
         D2D1_RECT_F toggle{};
     };
     std::array<CarouselTabRowRects, 7> m_carouselTabRows{};
+    std::array<CarouselTabRowRects, 8> m_dpItemRows{};
     struct OverlayStackRowRects {
         D2D1_RECT_F card{};
         D2D1_RECT_F dec{};
@@ -62693,6 +62980,9 @@ constexpr UINT kInputMethodPollMs = 500;
 // toggled it.
 constexpr UINT_PTR kCapsLockTimerId = 58;
 constexpr UINT kCapsLockWaitMs = 50;
+constexpr UINT_PTR kUnifiedLeaveTimerId = 59;
+constexpr UINT kUnifiedLeaveTickMs = 80;
+constexpr UINT_PTR kDynamicPillHideTimerId = 87;
 constexpr UINT kInputMethodWaitMs = 100;
 constexpr DWORD kEventObjectImeShow = 0x8027;
 constexpr DWORD kEventObjectImeChange = 0x8029;
@@ -62854,6 +63144,8 @@ struct RemovableDrive {
 };
 SRWLOCK g_drivesLock = SRWLOCK_INIT;
 std::vector<RemovableDrive> g_drives;
+// Arrived / removed USB drive notices routed to the unified popup pipeline.
+std::vector<std::pair<bool, std::wstring>> g_driveNotices;
 // Tells the island the drives changed (see g_drives).
 constexpr UINT WM_APP_DRIVES = WM_APP + 76;
 // WM_APP_DRIVES's wParam when it comes from DrivesThreadProc (it's ending).
@@ -62907,7 +63199,7 @@ std::wstring DriveName(const RemovableDrive& drive) {
 DWORD WINAPI DrivesThreadProc(LPVOID parameter) {
     std::unique_ptr<DriveJob> job((DriveJob*)parameter);
     std::vector<RemovableDrive> drives;
-    std::vector<IslandToast> toasts;
+    std::vector<std::pair<bool, std::wstring>> notices;
     const DWORD present = GetLogicalDrives();
     for (int i = 0; i < 26; i++) {
         if (!(present & (1u << i))) {
@@ -62926,26 +63218,27 @@ DWORD WINAPI DrivesThreadProc(LPVOID parameter) {
         }
         RemovableDrive drive{letter, label};
         if (job->arrived & (1u << i)) {
-            IslandToast toast;
-            toast.title = Tr(L"USB drive plugged in");
-            toast.text = DriveName(drive);
-            toast.openPath = root;
-            toasts.push_back(std::move(toast));
+            notices.push_back({true, DriveName(drive)});
         }
         drives.push_back(std::move(drive));
     }
     AcquireSRWLockExclusive(&g_drivesLock);
+    if (job->removed) {
+        for (const auto& prev : g_drives) {
+            const int idx = prev.letter - L'A';
+            if (idx >= 0 && idx < 26 && (job->removed & (1u << idx))) {
+                notices.push_back({false, DriveName(prev)});
+            }
+        }
+    }
     g_drives = std::move(drives);
+    if (!notices.empty()) {
+        g_driveNotices.insert(g_driveNotices.end(),
+                              std::make_move_iterator(notices.begin()),
+                              std::make_move_iterator(notices.end()));
+    }
     ReleaseSRWLockExclusive(&g_drivesLock);
     PostMessage(job->notify, WM_APP_DRIVES, kDrivesListed, job->id);
-    if (!toasts.empty()) {
-        AcquireSRWLockExclusive(&g_islandToastsLock);
-        g_islandToasts.insert(g_islandToasts.end(),
-                              std::make_move_iterator(toasts.begin()),
-                              std::make_move_iterator(toasts.end()));
-        ReleaseSRWLockExclusive(&g_islandToastsLock);
-        PostMessage(job->notify, WM_APP_TOAST, 0, 0);
-    }
     return 0;
 }
 
@@ -75252,6 +75545,7 @@ class IslandHud {
     }
 
     void ShowVolume(int percent, bool muted, POINT anchorCenterBottom, RECT workArea, float scale) {
+        const bool swapped = m_visible && m_open > 0.05 && m_kind != Kind::Volume;
         CollapseState(true);
         m_kind = Kind::Volume;
         m_level = std::clamp(percent, 0, 100);
@@ -75261,11 +75555,13 @@ class IslandHud {
         m_title = muted ? L"Muted" : L"Volume";
         m_sub = std::to_wstring(m_level) + L"%";
         m_barTarget = muted ? 0.0 : (m_level / 100.0);
-        if (!m_visible) m_barShown = m_barTarget;
+        if (!m_visible || swapped) m_barShown = m_barTarget;
+        if (swapped) { m_swap = 0.0; m_swapVel = 0.0; }
         OpenAt(anchorCenterBottom, workArea, scale, 2.2);
     }
 
     void ShowBrightness(int percent, POINT anchorCenterBottom, RECT workArea, float scale) {
+        const bool swapped = m_visible && m_open > 0.05 && m_kind != Kind::Brightness;
         CollapseState(true);
         m_kind = Kind::Brightness;
         m_level = std::clamp(percent, 0, 100);
@@ -75275,12 +75571,17 @@ class IslandHud {
         m_title = L"Brightness";
         m_sub = std::to_wstring(m_level) + L"%";
         m_barTarget = m_level / 100.0;
-        if (!m_visible) m_barShown = m_barTarget;
+        if (!m_visible || swapped) m_barShown = m_barTarget;
+        if (swapped) { m_swap = 0.0; m_swapVel = 0.0; }
         OpenAt(anchorCenterBottom, workArea, scale, 2.2);
     }
 
     void ShowAlert(WCHAR glyph, int color, const std::wstring& title, const std::wstring& sub,
                    POINT anchorCenterBottom, RECT workArea, float scale, double durationSec = 2.6) {
+        const bool swapped =
+            m_visible && m_open > 0.05 &&
+            (m_kind != Kind::Alert || m_glyph != glyph || m_title != title ||
+             m_sub != sub || m_glyphColor != color);
         CollapseState(true);
         m_kind = Kind::Alert;
         m_glyph = glyph;
@@ -75288,6 +75589,7 @@ class IslandHud {
         m_title = title;
         m_sub = sub;
         m_muted = false;
+        if (swapped) { m_swap = 0.0; m_swapVel = 0.0; }
         OpenAt(anchorCenterBottom, workArea, scale, durationSec);
     }
 
@@ -75310,8 +75612,10 @@ class IslandHud {
                          UINT thumbSerial, bool artLoading,
                          POINT anchorCenterBottom, RECT workArea, float scale, double durationSec = 4.6) {
         const bool sameTrack = (m_kind == Kind::TrackChange) && TrackMatches(title, source);
+        const bool swapped = m_visible && m_open > 0.05 && !sameTrack;
         CollapseState(true);
         m_kind = Kind::TrackChange;
+        if (swapped) { m_swap = 0.0; m_swapVel = 0.0; }
         m_title = title;
         m_trackArtist = artist;
         m_trackSource = source;
@@ -75403,6 +75707,10 @@ class IslandHud {
         m_wanted = false;
         m_visibleScreenRect = {};
         m_open = m_openVel = 0.0;
+        m_wShown = m_wVel = 0.0;
+        m_hShown = m_hVel = 0.0;
+        m_swap = 1.0;
+        m_swapVel = 0.0;
     }
 
     bool Animate(double dt) {
@@ -75414,6 +75722,18 @@ class IslandHud {
         }
         bool springMoving = SpringTowards(m_open, m_openVel, m_wanted ? 1.0 : 0.0,
                                           m_wanted ? 0.34 : 0.24, dt, m_wanted ? 0.90 : 1.0);
+        const auto [tgtW, tgtH] = ComputeTargetDims();
+        if (m_wShown <= 0.5 || m_hShown <= 0.5) {
+            m_wShown = tgtW;
+            m_hShown = tgtH;
+            m_wVel = m_hVel = 0.0;
+        } else {
+            springMoving = SpringTowards(m_wShown, m_wVel, tgtW, 0.24, dt, 0.92) || springMoving;
+            springMoving = SpringTowards(m_hShown, m_hVel, tgtH, 0.24, dt, 0.92) || springMoving;
+        }
+        if (m_swap < 0.999) {
+            springMoving = SpringTowards(m_swap, m_swapVel, 1.0, 0.20, dt, 0.96) || springMoving;
+        }
         if (m_kind == Kind::Volume || m_kind == Kind::Brightness) {
             springMoving = SpringTowards(m_barShown, m_barVel, m_barTarget, 0.22, dt) || springMoving;
         }
@@ -75428,6 +75748,10 @@ class IslandHud {
         if (!m_wanted && m_open <= 0.008) {
             m_open = m_openVel = 0.0;
             m_expand = m_expandVel = 0.0;
+            m_wShown = m_wVel = 0.0;
+            m_hShown = m_hVel = 0.0;
+            m_swap = 1.0;
+            m_swapVel = 0.0;
             m_visible = false;
             m_visibleScreenRect = {};
             m_hovered = false;
@@ -75453,7 +75777,7 @@ class IslandHud {
         // When TrackChange has settled, let scrolling marquee run at full user
         // smoothness; otherwise pace idle redraws using AmbientSpinInterval().
         if (m_kind == Kind::TrackChange && m_wanted && !springMoving && m_open >= 0.995) {
-            const float avail = std::round(320 * m_scale) - std::round((10 + 32 + 10 + 14) * m_scale);
+            const float avail = std::round(256 * m_scale) - std::round((5 + 26 + 8 + 12) * m_scale);
             const bool trackScrolls = m_cachedTrackW > avail + 2.0f;
             if (!trackScrolls) {
                 if (now - m_lastTrackFrameAt < AmbientSpinInterval()) return true;
@@ -75742,12 +76066,19 @@ class IslandHud {
     }
 
     void OpenAt(POINT anchor, RECT work, float scale, double durationSec) {
+        const bool wasVisible = m_visible && m_open > 0.05;
         m_anchor = anchor;
         m_work = work;
         m_baseScale = std::max(0.75f, scale);
         m_scale = std::max(0.5f, m_baseScale * HudSizeFactor());
         m_wanted = true;
         m_visible = true;
+        if (!wasVisible) {
+            m_wShown = m_wVel = 0.0;
+            m_hShown = m_hVel = 0.0;
+            m_swap = 1.0;
+            m_swapVel = 0.0;
+        }
         m_expiresAt =
             durationSec > 0.0 ? (NowSeconds() + HudDurationSeconds()) : 0.0;
         EnsureWindow();
@@ -75762,6 +76093,7 @@ class IslandHud {
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             kHudClassName, L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, g_module, this);
         if (m_hwnd) {
+            DisablePopupDwmChrome(m_hwnd);
             if (!m_d2d) D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, m_d2d.put());
             if (m_d2d) m_canvas.Create(m_d2d.get());
             if (!m_dwrite) {
@@ -75859,34 +76191,44 @@ class IslandHud {
         return m_cachedAlertW;
     }
 
-    void Render() {
-        if (!m_hwnd || !m_dwrite) return;
+    std::pair<float, float> ComputeTargetDims() {
         m_scale = std::max(0.5f, m_baseScale * HudSizeFactor());
         EnsureFormats();
         const float s = m_scale;
-        // HUD proportions: slim single-slider Volume/Brightness (176x24), Alert & TrackChange hug content
-        float contentW = std::round(176 * s);
+        float contentW = std::round(160 * s);
         float contentH = std::round(24 * s);
         if (m_kind == Kind::Alert) {
-            contentH = m_sub.empty() ? std::round(44 * s) : std::round(52 * s);
-            const float badgeSz = std::max(std::round(24 * s), contentH - std::round(16 * s));
+            contentH = m_sub.empty() ? std::round(36 * s) : std::round(44 * s);
+            const float badgeSz = std::max(std::round(20 * s), contentH - std::round(12 * s));
             const float textW = EnsureAlertTextWidth(contentH);
             contentW = std::clamp(
-                std::round(13 * s + badgeSz + 12 * s + textW + 18 * s),
-                std::round(128 * s), std::round(340 * s));
+                std::round(10 * s + badgeSz + 10 * s + textW + 14 * s),
+                std::round(112 * s), std::round(276 * s));
         } else if (m_kind == Kind::TrackChange) {
-            contentH = std::round(44 * s);
+            contentH = std::round(36 * s);
             const float titleW = EnsureTrackTitleWidth(contentH);
-            // Minimum width is the circle (pill height). Short titles hug the
-            // cover with compact padding instead of sitting in a fixed 156px pill.
             contentW = titleW <= 0.0f
                            ? contentH
-                           : std::clamp(std::round(10 * s + 32 * s + 10 * s + titleW + 16 * s),
-                                        contentH, std::round(320 * s));
+                           : std::clamp(std::round(5 * s + 26 * s + 8 * s + titleW + 12 * s),
+                                        contentH, std::round(256 * s));
         }
+        return {contentW, contentH};
+    }
+
+    void Render() {
+        if (!m_hwnd || !m_dwrite) return;
+        const auto [targetW, targetH] = ComputeTargetDims();
+        const float s = m_scale;
+        if (m_wShown <= 0.5 || m_hShown <= 0.5) {
+            m_wShown = targetW;
+            m_hShown = targetH;
+        }
+        const float contentW = (float)std::max(30.0, m_wShown);
+        const float contentH = (float)std::max(20.0, m_hShown);
 
         const float pad = std::round(14 * s);
-        const SIZE winSz{(LONG)std::ceil(contentW + pad * 2), (LONG)std::ceil(contentH + pad * 2)};
+        const SIZE winSz{(LONG)std::ceil(std::max(contentW, targetW) + pad * 2),
+                         (LONG)std::ceil(std::max(contentH, targetH) + pad * 2)};
         const float t = (float)std::clamp(m_open, 0.0, 1.0);
         const float minPillW =
             (m_kind == Kind::TrackChange) ? contentH : std::round(64 * s);
@@ -75943,6 +76285,20 @@ class IslandHud {
         target->FillRoundedRectangle({pill, radius, radius}, brush);
         DrawI1ModernChrome(m_canvas, brush, pill, radius, t, 0.06f, 0.90f);
 
+        const float swapRaw = (float)std::clamp(m_swap, 0.0, 1.0);
+        const float swapT = swapRaw * swapRaw * (3.0f - 2.0f * swapRaw);
+        ID2D1Layer* swapLayer = (swapT < 0.995f) ? m_canvas.ContentLayer() : nullptr;
+        const bool swapLayered = (swapLayer != nullptr);
+        if (swapLayered) {
+            target->PushLayer(
+                D2D1::LayerParameters(pill, nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                      D2D1::IdentityMatrix(), swapT),
+                swapLayer);
+            const float sc = 0.96f + 0.04f * swapT;
+            const D2D1_POINT_2F pc{(pill.left + pill.right) * 0.5f, (pill.top + pill.bottom) * 0.5f};
+            target->SetTransform(D2D1::Matrix3x2F::Scale(sc, sc, pc) *
+                                 D2D1::Matrix3x2F::Translation(0.0f, 2.5f * s * (1.0f - swapT)));
+        }
         const float cy = (pill.top + pill.bottom) * 0.5f;
         if (m_kind == Kind::Volume || m_kind == Kind::Brightness) {
             const float padX = std::round(10 * s);
@@ -76032,10 +76388,10 @@ class IslandHud {
                                  {tL, cy - std::round(1 * s), tR, cy + std::round(16 * s)}, brush);
             }
         } else if (m_kind == Kind::TrackChange) {
-            const float artD = std::round(32 * s);
+            const float artD = std::round(26 * s);
             const float artX = m_title.empty()
                                    ? (pill.left + pill.right - artD) * 0.5f
-                                   : pill.left + std::round(10 * s);
+                                   : pill.left + std::round(5 * s);
             const D2D1_RECT_F artR{artX, (pill.top + pill.bottom - artD) * 0.5f,
                                    artX + artD, (pill.top + pill.bottom + artD) * 0.5f};
             const D2D1_POINT_2F ac{(artR.left + artR.right) * 0.5f, (artR.top + artR.bottom) * 0.5f};
@@ -76066,8 +76422,8 @@ class IslandHud {
             }
 
             if (!m_title.empty()) {
-                const D2D1_RECT_F textR{artR.right + std::round(10 * s), pill.top,
-                                        pill.right - std::round(14 * s), pill.bottom};
+                const D2D1_RECT_F textR{artR.right + std::round(8 * s), pill.top,
+                                        pill.right - std::round(12 * s), pill.bottom};
                 brush->SetColor(Fg(0.96f));
                 target->PushAxisAlignedClip(textR, D2D1_ANTIALIAS_MODE_ALIASED);
                 float scrollX = 0.0f;
@@ -76097,6 +76453,10 @@ class IslandHud {
                 }
                 target->PopAxisAlignedClip();
             }
+        }
+        if (swapLayered) {
+            target->SetTransform(D2D1::Matrix3x2F::Identity());
+            target->PopLayer();
         }
 
         m_canvas.End(m_hwnd, {x, y}, t);
@@ -76129,6 +76489,9 @@ class IslandHud {
     POINT m_anchor{};
     RECT m_work{};
     double m_open = 0.0, m_openVel = 0.0;
+    double m_wShown = 0.0, m_wVel = 0.0;
+    double m_hShown = 0.0, m_hVel = 0.0;
+    double m_swap = 1.0, m_swapVel = 0.0;
     double m_expand = 0.0, m_expandVel = 0.0;
     double m_barShown = 0.0, m_barVel = 0.0, m_barTarget = 0.0;
     double m_expiresAt = 0.0, m_artRevealAt = 0.0, m_marqueeStart = 0.0;
@@ -76164,6 +76527,2922 @@ LRESULT CALLBACK HudWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
     if (auto* hud = reinterpret_cast<IslandHud*>(GetWindowLongPtrW(hWnd, GWLP_USERDATA))) {
         return hud->HandleMessage(msg, wParam, lParam);
+    }
+    return DefWindowProcW(hWnd, msg, wParam, lParam);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Unified Dynamic Island: Spring physics (Workspace 1 feel), Detached Top-Bar
+// Toggle Button (with notification dot), and iOS-style Dynamic Island Collapsed
+// Pill with seamless in-place TrackChange morphing.
+////////////////////////////////////////////////////////////////////////////////
+
+struct DiSpring {
+    double value = 0.0;
+    double velocity = 0.0;
+    double target = 0.0;
+
+    void Reset(double v) {
+        value = v;
+        target = v;
+        velocity = 0.0;
+    }
+
+    // Exact Workspace 1 fixed-substep damped harmonic oscillator:
+    // base 280/24, expanding 380/26, collapsing 200/28.
+    bool Step(double dt, double stiffness, double damping) {
+        if (AnimationLevel() >= 2) {
+            const bool moved = std::fabs(value - target) > 0.001;
+            value = target;
+            velocity = 0.0;
+            return moved;
+        }
+        dt = std::clamp(dt, 0.001, 0.050);
+        constexpr double kFixedDt = 0.0005;
+        double remaining = dt;
+        while (remaining > 0.0) {
+            const double step = std::min(remaining, kFixedDt);
+            const double disp = value - target;
+            const double acc = -stiffness * disp - damping * velocity;
+            velocity += acc * step;
+            value += velocity * step;
+            remaining -= step;
+        }
+        if (std::fabs(value - target) < 0.01 && std::fabs(velocity) < 0.01) {
+            value = target;
+            velocity = 0.0;
+            return false;
+        }
+        return true;
+    }
+};
+
+constexpr PCWSTR kTopToggleClassName = L"WindhawkMacIslandTopToggle";
+LRESULT CALLBACK TopToggleWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
+
+class TopBarToggleButton {
+   public:
+    void AttachFactories(ID2D1Factory* d2d, IDWriteFactory* dwrite) {
+        m_d2d.copy_from(d2d);
+        m_dwrite.copy_from(dwrite);
+        m_fmtScale = 0.0f;
+        m_drawnKey.clear();
+    }
+
+    void SetClickHandler(std::function<void()> fn) { m_onClick = std::move(fn); }
+    void SetContextHandlers(std::function<void()> onOpenSettings,
+                            std::function<void()> onTogglePin,
+                            std::function<bool()> isPinned) {
+        m_onOpenSettings = std::move(onOpenSettings);
+        m_onTogglePin = std::move(onTogglePin);
+        m_isPinned = std::move(isPinned);
+    }
+
+    HWND Window() const { return m_hwnd; }
+    bool IsVisible() const { return m_visible && m_alpha > 0.01; }
+    bool IsHovered() const { return m_hovered; }
+    RECT ScreenRect() const { return m_screenRect; }
+
+    void Sync(bool wanted,
+              bool topBarOpen,
+              bool hasNotification,
+              const RECT& cardRect,
+              const RECT& workArea,
+              float scale,
+              float cardOpacity) {
+        const bool wasWanted = m_wanted;
+        m_wanted = wanted && cardOpacity > 0.02f &&
+                   cardRect.right > cardRect.left &&
+                   cardRect.bottom > cardRect.top;
+        m_topBarOpen = topBarOpen;
+        m_hasNotification = hasNotification;
+        m_cardRect = cardRect;
+        m_workArea = workArea;
+        m_scale = std::max(0.75f, scale);
+        m_targetAlpha = m_wanted ? std::clamp((double)cardOpacity, 0.0, 1.0) : 0.0;
+        if (m_wanted) {
+            EnsureWindow();
+            if (!m_visible && m_hwnd) {
+                m_visible = true;
+            }
+            if (!wasWanted) StartIslandAnimation();
+        }
+    }
+
+    bool Animate(double dt) {
+        if (!m_visible && !m_wanted) return false;
+        const double now = NowSeconds();
+        const double animDt = dt * (std::clamp(g_settings.islandDynamicPillAnimSpeed, 50, 200) / 100.0);
+        bool springMoving = false;
+        springMoving |= SpringTowards(m_alpha, m_alphaVel, m_targetAlpha,
+                                      m_wanted ? 0.22 : 0.16, animDt, 1.0);
+        springMoving |= SpringTowards(m_openAngle, m_openAngleVel,
+                                      m_topBarOpen ? 180.0 : 0.0, 0.28, animDt, 0.88);
+        springMoving |= SpringTowards(m_hoverAmt, m_hoverVel,
+                                      m_hovered ? 1.0 : 0.0, 0.18, animDt, 0.92);
+        springMoving |= SpringTowards(m_pressAmt, m_pressVel,
+                                      m_pressed ? 1.0 : 0.0, 0.14, animDt, 0.78);
+        springMoving |= SpringTowards(m_dotAmt, m_dotVel,
+                                      m_hasNotification ? 1.0 : 0.0, 0.26, animDt, 0.82);
+
+        if (!m_wanted && m_alpha <= 0.008) {
+            m_alpha = m_alphaVel = 0.0;
+            m_visible = false;
+            m_hovered = false;
+            m_pressed = false;
+            m_tracking = false;
+            m_screenRect = {};
+            m_liquid.Hide();
+            m_canvas.TrimBitmaps();
+            m_drawnKey.clear();
+            if (m_hwnd) ShowWindow(m_hwnd, SW_HIDE);
+            return false;
+        }
+        const bool ambient = m_hasNotification && m_dotAmt > 0.05;
+        if (!springMoving && ambient) {
+            if (now - m_lastPulseAt < AmbientSpinInterval()) {
+                return true;
+            }
+            m_lastPulseAt = now;
+        }
+        Render(now);
+        return springMoving || ambient;
+    }
+
+    void Destroy() {
+        m_liquid.Destroy();
+        m_canvas.Destroy();
+        m_iconFmt = nullptr;
+        m_fmtScale = 0.0f;
+        m_drawnKey.clear();
+        if (m_hwnd) {
+            DestroyWindow(m_hwnd);
+            m_hwnd = nullptr;
+        }
+        m_visible = false;
+        m_wanted = false;
+        m_hovered = false;
+        m_pressed = false;
+        m_tracking = false;
+        m_screenRect = {};
+    }
+
+    LRESULT HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
+        if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+        if (msg == WM_MOUSEMOVE) {
+            if (!m_tracking && m_hwnd) {
+                TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, m_hwnd, 0};
+                TrackMouseEvent(&tme);
+                m_tracking = true;
+            }
+            if (!m_hovered) {
+                m_hovered = true;
+                StartIslandAnimation();
+            }
+            return 0;
+        }
+        if (msg == WM_MOUSELEAVE) {
+            m_tracking = false;
+            if (m_hovered || m_pressed) {
+                m_hovered = false;
+                m_pressed = false;
+                StartIslandAnimation();
+            }
+            NotifyUnifiedClusterMouseLeave();
+            return 0;
+        }
+        if (msg == WM_LBUTTONDOWN) {
+            m_pressed = true;
+            StartIslandAnimation();
+            return 0;
+        }
+        if (msg == WM_LBUTTONUP) {
+            const bool fire = m_pressed;
+            m_pressed = false;
+            StartIslandAnimation();
+            if (fire && m_onClick) m_onClick();
+            return 0;
+        }
+        if (msg == WM_CAPTURECHANGED) {
+            if (m_pressed) {
+                m_pressed = false;
+                StartIslandAnimation();
+            }
+            return 0;
+        }
+        if (msg == WM_RBUTTONUP) {
+            HMENU menu = CreatePopupMenu();
+            if (menu) {
+                const bool pinned = m_isPinned && m_isPinned();
+                AppendMenuW(menu, MF_STRING | (m_topBarOpen ? MF_CHECKED : 0), 1,
+                            Tr(L"Show Extend Island", L"Mostrar Extend Island"));
+                AppendMenuW(menu, MF_STRING | (pinned ? MF_CHECKED : 0), 2,
+                            Tr(L"Pin Island open", L"Fixar Island aberta"));
+                AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(menu, MF_STRING, 3,
+                            Tr(L"Island settings...", L"Configurações da Island..."));
+                POINT pt{};
+                GetCursorPos(&pt);
+                SetForegroundWindow(m_hwnd);
+                const UINT cmd = TrackPopupMenu(
+                    menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+                    pt.x, pt.y, 0, m_hwnd, nullptr);
+                DestroyMenu(menu);
+                if (cmd == 1 && m_onClick) m_onClick();
+                else if (cmd == 2 && m_onTogglePin) m_onTogglePin();
+                else if (cmd == 3 && m_onOpenSettings) m_onOpenSettings();
+            }
+            return 0;
+        }
+        return DefWindowProcW(m_hwnd, msg, wParam, lParam);
+    }
+
+   private:
+    void EnsureWindow() {
+        if (m_hwnd) return;
+        m_hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            kTopToggleClassName, L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr,
+            g_module, this);
+        if (m_hwnd) {
+            DisablePopupDwmChrome(m_hwnd);
+            if (!m_d2d) D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, m_d2d.put());
+            if (m_d2d) m_canvas.Create(m_d2d.get());
+            if (!m_dwrite) {
+                DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                    reinterpret_cast<IUnknown**>(m_dwrite.put()));
+            }
+        }
+    }
+
+    void EnsureFormat() {
+        if (!m_dwrite || m_fmtScale == m_scale) return;
+        m_fmtScale = m_scale;
+        m_iconFmt = nullptr;
+        if (SUCCEEDED(m_dwrite->CreateTextFormat(
+                IconFont(), nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                10.5f * m_scale, L"", m_iconFmt.put()))) {
+            m_iconFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            m_iconFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            m_iconFmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        }
+    }
+
+    void Render(double now) {
+        if (!m_hwnd || !m_visible) return;
+        EnsureFormat();
+        const float s = m_scale;
+        const float btnSz = std::round(26.0f * s);
+        const float pad = std::round(10.0f * s);
+        const SIZE winSz{(LONG)std::ceil(btnSz + pad * 2.0f),
+                         (LONG)std::ceil(btnSz + pad * 2.0f)};
+        const LONG gap = (LONG)std::round(8.0f * s);
+
+        // Detached outside top-right of the unified Island card (flips left if tight on right).
+        LONG btnLeft = m_cardRect.right + gap;
+        if (m_workArea.right > m_workArea.left &&
+            btnLeft + (LONG)btnSz + 4 > m_workArea.right) {
+            btnLeft = m_cardRect.left - gap - (LONG)btnSz;
+        }
+        LONG btnTop = m_cardRect.top;
+        if (m_workArea.bottom > m_workArea.top) {
+            btnTop = std::clamp(btnTop, m_workArea.top + 2,
+                                std::max(m_workArea.top + 2,
+                                         m_workArea.bottom - (LONG)btnSz - 2));
+        }
+        const POINT winPos{btnLeft - (LONG)pad, btnTop - (LONG)pad};
+        m_screenRect = {btnLeft, btnTop, btnLeft + (LONG)btnSz, btnTop + (LONG)btnSz};
+
+        const float alpha = (float)std::clamp(m_alpha, 0.0, 1.0);
+        const int pulseStep = (m_hasNotification && m_dotAmt > 0.05)
+                                  ? (int)std::lround((0.5 + 0.5 * std::sin(now * 3.0)) * 24.0)
+                                  : 0;
+        const std::wstring key =
+            std::to_wstring(winPos.x) + L"," + std::to_wstring(winPos.y) + L"|" +
+            std::to_wstring((int)std::lround(s * 100)) + L"|" +
+            std::to_wstring((int)std::lround(alpha * 255)) + L"|" +
+            std::to_wstring((int)std::lround(m_openAngle * 10)) + L"|" +
+            std::to_wstring((int)std::lround(m_hoverAmt * 100)) + L"|" +
+            std::to_wstring((int)std::lround(m_pressAmt * 100)) + L"|" +
+            std::to_wstring((int)std::lround(m_dotAmt * 100)) + L"|" +
+            std::to_wstring(pulseStep) + L"|" +
+            std::to_wstring(g_theme.light ? 1 : 0) + L"|" +
+            std::to_wstring(LiquidGlassOn() ? 1 : 0) + L"|" +
+            std::to_wstring(m_liquid.StageState());
+        if (key == m_drawnKey) return;
+
+        if (!m_canvas.Begin(winSz)) return;
+        m_drawnKey = key;
+        ID2D1RenderTarget* target = m_canvas.target.get();
+        ID2D1SolidColorBrush* brush = m_canvas.SolidBrush(Bg(1));
+        if (!target || !brush) {
+            m_canvas.Finish();
+            return;
+        }
+
+        const float cx = pad + btnSz * 0.5f;
+        const float cy = pad + btnSz * 0.5f;
+        const float sc = (1.0f + 0.055f * (float)std::clamp(m_hoverAmt, 0.0, 1.0)) *
+                         (1.0f - 0.075f * (float)std::clamp(m_pressAmt, 0.0, 1.0));
+        const float half = (btnSz * 0.5f) * sc;
+        const D2D1_RECT_F rc{cx - half, cy - half, cx + half, cy + half};
+        const float radius = half;
+
+        const bool liquid = LiquidGlassOn();
+        const bool overLiquid = liquid && m_liquid.Shown();
+        if (!overLiquid) {
+            DrawI1SoftShadow(target, brush, rc, radius, s, alpha, true);
+            brush->SetColor(Bg(1.0f));
+        } else {
+            brush->SetColor(D2D1::ColorF(0, 0, 0, 1.0f / 255.0f));
+        }
+        target->FillRoundedRectangle({rc, radius, radius}, brush);
+        if (!overLiquid) {
+            DrawI1ModernChrome(m_canvas, brush, rc, radius, alpha, 0.07f, 0.90f);
+        }
+        if (m_hoverAmt > 0.01) {
+            const float ha = (float)std::clamp(m_hoverAmt, 0.0, 1.0);
+            brush->SetColor(Fg(0.10f * ha));
+            target->FillRoundedRectangle({rc, radius, radius}, brush);
+            brush->SetColor(Fg(0.18f * ha));
+            target->DrawRoundedRectangle({rc, radius, radius}, brush, std::max(0.8f, 0.9f * s));
+        }
+
+        // Rotating chevron glyph (points down when top bar is collapsed, up when open).
+        if (m_iconFmt) {
+            const WCHAR glyph = 0xE70D;  // ChevronDown -> rotates 180 deg to ChevronUp
+            D2D1_MATRIX_3X2_F prev;
+            target->GetTransform(&prev);
+            target->SetTransform(
+                D2D1::Matrix3x2F::Rotation((float)m_openAngle, {cx, cy}) * prev);
+            brush->SetColor(Fg(0.84f + 0.16f * (float)std::clamp(m_hoverAmt, 0.0, 1.0)));
+            DrawGlyph(target, &glyph, 1, m_iconFmt.get(), rc, brush);
+            target->SetTransform(prev);
+        }
+
+        // Notification dot (top-right corner, matching app notification dot with gentle pulse halo).
+        if (m_dotAmt > 0.01) {
+            const float dotT = (float)std::clamp(m_dotAmt, 0.0, 1.15);
+            const float dotR = std::round(3.1f * s) * dotT;
+            const D2D1_POINT_2F dotC{rc.right - std::round(2.5f * s),
+                                     rc.top + std::round(2.5f * s)};
+            const float pulse = 0.5f + 0.5f * (float)std::sin(now * 3.0);
+            if (m_hasNotification && dotT > 0.5f) {
+                const float haloR = dotR + (1.6f + 2.4f * pulse) * s;
+                brush->SetColor(D2D1::ColorF(1.0f, 0.27f, 0.23f, 0.32f * (1.0f - 0.55f * pulse)));
+                target->FillEllipse({dotC, haloR, haloR}, brush);
+            }
+            brush->SetColor(Bg(1.0f));
+            target->FillEllipse({dotC, dotR + std::max(1.0f, 1.2f * s),
+                                 dotR + std::max(1.0f, 1.2f * s)},
+                                brush);
+            brush->SetColor(D2D1::ColorF(1.0f, 0.27f, 0.23f, 1.0f));
+            target->FillEllipse({dotC, dotR, dotR}, brush);
+        }
+
+        m_canvas.End(m_hwnd, winPos, alpha);
+        if (alpha > 0.005f) {
+            if (!IsWindowVisible(m_hwnd)) {
+                ShowWindow(m_hwnd, SW_SHOWNOACTIVATE);
+            }
+            if (m_wanted) {
+                SetWindowPos(m_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            }
+        }
+        if (liquid && alpha > 0.005f) {
+            GlassShape gs;
+            gs.rect = rc;
+            gs.radius = radius;
+            gs.tint = Bg(GlassTint(LiquidTint()));
+            gs.opacity = alpha;
+            m_liquid.Show(m_hwnd, winPos, winSz, {gs});
+            if (overLiquid && !m_liquid.Shown()) {
+                m_drawnKey.clear();
+                Render(now);
+                return;
+            }
+        } else {
+            m_liquid.Hide();
+        }
+    }
+
+    HWND m_hwnd = nullptr;
+    winrt::com_ptr<ID2D1Factory> m_d2d;
+    winrt::com_ptr<IDWriteFactory> m_dwrite;
+    LayeredCanvas m_canvas;
+    GlassLayer m_liquid;
+    winrt::com_ptr<IDWriteTextFormat> m_iconFmt;
+    float m_scale = 1.0f, m_fmtScale = 0.0f;
+    bool m_visible = false, m_wanted = false, m_topBarOpen = false;
+    bool m_hasNotification = false, m_hovered = false, m_pressed = false, m_tracking = false;
+    double m_alpha = 0.0, m_alphaVel = 0.0, m_targetAlpha = 0.0;
+    double m_openAngle = 0.0, m_openAngleVel = 0.0;
+    double m_hoverAmt = 0.0, m_hoverVel = 0.0;
+    double m_pressAmt = 0.0, m_pressVel = 0.0;
+    double m_dotAmt = 0.0, m_dotVel = 0.0;
+    double m_lastPulseAt = 0.0;
+    RECT m_cardRect{}, m_workArea{}, m_screenRect{};
+    std::wstring m_drawnKey;
+    std::function<void()> m_onClick;
+    std::function<void()> m_onOpenSettings;
+    std::function<void()> m_onTogglePin;
+    std::function<bool()> m_isPinned;
+};
+
+LRESULT CALLBACK TopToggleWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_NCCREATE) {
+        const auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lParam);
+        SetWindowLongPtrW(hWnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+        return TRUE;
+    }
+    if (auto* btn = reinterpret_cast<TopBarToggleButton*>(GetWindowLongPtrW(hWnd, GWLP_USERDATA))) {
+        return btn->HandleMessage(msg, wParam, lParam);
+    }
+    return DefWindowProcW(hWnd, msg, wParam, lParam);
+}
+
+// Live feed snapshot passed from Island into DynamicIslandPill (zero allocations on idle).
+struct DynamicPillFeed {
+    std::wstring clockTime;
+    std::wstring clockDate;
+    bool mediaPresent = false;
+    bool mediaPlaying = false;
+    std::wstring mediaTitle;
+    std::wstring mediaArtist;
+    UINT mediaThumbSerial = 0;
+    const std::vector<BYTE>* mediaThumbBytes = nullptr;
+    bool weatherValid = false;
+    std::wstring weatherGlyph;
+    std::wstring weatherTemp;
+    int cpuPct = -1;
+    int ramPct = -1;
+    int batteryPct = -1;
+    bool batteryCharging = false;
+    bool timerActive = false;
+    bool timerRunning = false;
+    float timerProgress = 0.0f;
+    std::wstring timerText;
+    bool transferActive = false;
+    float transferProgress = -1.0f;
+    std::wstring transferText;
+    bool micActive = false;
+    bool camActive = false;
+    std::wstring privacyApp;
+    bool hasNotification = false;
+};
+
+// Dynamic Pill priority ordering & visibility (8 items; highest enabled & active item wins).
+constexpr int kDynamicPillItems = 8;
+constexpr int kDpItemPrivacy  = 0;
+constexpr int kDpItemTimer    = 1;
+constexpr int kDpItemTransfer = 2;
+constexpr int kDpItemMedia    = 3;
+constexpr int kDpItemClock    = 4;
+constexpr int kDpItemBattery  = 5;
+constexpr int kDpItemWeather  = 6;
+constexpr int kDpItemSystem   = 7;
+constexpr int kDpAllMask      = (1 << kDynamicPillItems) - 1;
+// Default ON: Privacy, Timer, Transfer, Media, Clock (Battery/Weather/System OFF -> 0% idle CPU).
+constexpr int kDpDefaultMask  = (1 << kDpItemPrivacy) | (1 << kDpItemTimer) |
+                                (1 << kDpItemTransfer) | (1 << kDpItemMedia) |
+                                (1 << kDpItemClock);
+int g_dpItemMask = kDpDefaultMask;
+std::array<int, kDynamicPillItems> g_dpItemOrder = {
+    kDpItemPrivacy, kDpItemTimer,   kDpItemTransfer, kDpItemMedia,
+    kDpItemClock,   kDpItemBattery, kDpItemWeather,  kDpItemSystem};
+bool g_dpItemsLoaded = false;
+
+void NotifyDynamicPillItemsChanged();
+
+inline void LoadDynamicPillItemsConfig() {
+    g_dpItemsLoaded = true;
+    const int ver = Wh_GetIntValue(L"islandDpItemVer", 0);
+    int rawMask = Wh_GetIntValue(L"islandDpItemMask", kDpDefaultMask);
+    if (ver < 1) {
+        rawMask = kDpDefaultMask;
+        Wh_SetIntValue(L"islandDpItemMask", rawMask);
+        Wh_SetIntValue(L"islandDpItemVer", 1);
+    }
+    g_dpItemMask = (rawMask & kDpAllMask);
+
+    WCHAR buf[32] = L"";
+    Wh_GetStringValue(L"islandDpItemOrder", buf, ARRAYSIZE(buf));
+    std::array<int, kDynamicPillItems> parsed{};
+    bool seen[kDynamicPillItems]{};
+    int n = 0;
+    for (size_t i = 0; buf[i] && n < kDynamicPillItems; ++i) {
+        if (buf[i] >= L'0' && buf[i] < L'0' + kDynamicPillItems) {
+            const int id = buf[i] - L'0';
+            if (!seen[id]) {
+                seen[id] = true;
+                parsed[n++] = id;
+            }
+        }
+    }
+    for (int id = 0; id < kDynamicPillItems && n < kDynamicPillItems; ++id) {
+        if (!seen[id]) parsed[n++] = id;
+    }
+    g_dpItemOrder = parsed;
+}
+
+inline void EnsureDynamicPillItemsLoaded() {
+    if (!g_dpItemsLoaded) LoadDynamicPillItemsConfig();
+}
+
+inline bool IsDynamicPillItemEnabled(int itemId) {
+    EnsureDynamicPillItemsLoaded();
+    if (itemId < 0 || itemId >= kDynamicPillItems) return false;
+    return (g_dpItemMask & (1 << itemId)) != 0;
+}
+
+inline PCWSTR DynamicPillItemName(int itemId, bool english) {
+    static const PCWSTR kNames[kDynamicPillItems][2] = {
+        {L"Privacy (Mic / Camera)", L"Privacidade (Mic / C\u00E2mera)"},
+        {L"Timer / Pomodoro",       L"Timer / Pomodoro"},
+        {L"Active transfers",       L"Transfer\u00EAncias ativas"},
+        {L"Now Playing (Media)",    L"Reproduzindo (M\u00EDdia)"},
+        {L"Clock & Date",           L"Rel\u00F3gio e data"},
+        {L"Battery",                L"Bateria"},
+        {L"Weather",                L"Clima"},
+        {L"System (CPU / RAM)",     L"Sistema (CPU / RAM)"},
+    };
+    const int i = std::clamp(itemId, 0, kDynamicPillItems - 1);
+    return kNames[i][english ? 0 : 1];
+}
+
+inline WCHAR DynamicPillItemGlyph(int itemId) {
+    static constexpr WCHAR kGlyphs[kDynamicPillItems] = {
+        0xE720, 0xE916, 0xE896, 0xE8D6, 0xE823, 0xE83F, 0xE753, 0xE9D9,
+    };
+    return kGlyphs[std::clamp(itemId, 0, kDynamicPillItems - 1)];
+}
+
+inline void SaveDynamicPillItemsConfig() {
+    Wh_SetIntValue(L"islandDpItemMask", g_dpItemMask & kDpAllMask);
+    Wh_SetIntValue(L"islandDpItemVer", 1);
+    WCHAR buf[kDynamicPillItems + 1]{};
+    for (int i = 0; i < kDynamicPillItems; ++i) {
+        buf[i] = (WCHAR)(L'0' + std::clamp(g_dpItemOrder[i], 0, kDynamicPillItems - 1));
+    }
+    Wh_SetStringValue(L"islandDpItemOrder", buf);
+    NotifyDynamicPillItemsChanged();
+}
+
+inline bool ToggleDynamicPillItem(int itemId) {
+    EnsureDynamicPillItemsLoaded();
+    if (itemId < 0 || itemId >= kDynamicPillItems) return false;
+    if (IsDynamicPillItemEnabled(itemId)) g_dpItemMask &= ~(1 << itemId);
+    else g_dpItemMask |= (1 << itemId);
+    SaveDynamicPillItemsConfig();
+    return true;
+}
+
+inline bool MoveDynamicPillItem(int rowIdx, int delta) {
+    EnsureDynamicPillItemsLoaded();
+    const int target = rowIdx + delta;
+    if (rowIdx < 0 || rowIdx >= kDynamicPillItems ||
+        target < 0 || target >= kDynamicPillItems) {
+        return false;
+    }
+    std::swap(g_dpItemOrder[rowIdx], g_dpItemOrder[target]);
+    SaveDynamicPillItemsConfig();
+    return true;
+}
+
+constexpr PCWSTR kDynamicPillClassName = L"WindhawkMacIslandDynamicPill";
+LRESULT CALLBACK DynamicPillWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
+
+class DynamicIslandPill {
+   public:
+    void AttachFactories(ID2D1Factory* d2d, IDWriteFactory* dwrite) {
+        const bool sameFactories = (m_d2d.get() == d2d && m_dwrite.get() == dwrite);
+        m_d2d.copy_from(d2d);
+        m_dwrite.copy_from(dwrite);
+        m_drawnKey.clear();
+        if (sameFactories) return;
+        m_fmtScale = 0.0f;
+        m_trackLayer = nullptr;
+        m_trackLayerTarget = nullptr;
+        m_mediaArtBmp = nullptr;
+        m_mediaArtBrush = nullptr;
+        m_mediaArtBrushSrc = nullptr;
+        m_hasMediaArtAccent = false;
+        m_trackThumbBmp = nullptr;
+        m_trackThumbBrush = nullptr;
+        m_trackThumbBrushSrc = nullptr;
+        m_hasTrackArtAccent = false;
+        m_prevTrackThumbBmp = nullptr;
+        m_prevTrackThumbBrush = nullptr;
+        m_prevTrackThumbBrushSrc = nullptr;
+    }
+
+    void SetVolumeWheelCallback(std::function<void(int)> onVolWheel) {
+        m_onVolumeWheel = std::move(onVolWheel);
+    }
+
+    void SetArmHideTimerCallback(std::function<void()> onArmHideTimer) {
+        m_onArmHideTimer = std::move(onArmHideTimer);
+    }
+
+    void SetCallbacks(std::function<void()> onExpand,
+                      std::function<void(int)> onWheel,
+                      std::function<void()> onTogglePin,
+                      std::function<void()> onToggleTopBar,
+                      std::function<void()> onOpenSettings,
+                      std::function<bool()> isPinned,
+                      std::function<bool()> isTopBarOpen) {
+        m_onExpand = std::move(onExpand);
+        m_onWheel = std::move(onWheel);
+        m_onTogglePin = std::move(onTogglePin);
+        m_onToggleTopBar = std::move(onToggleTopBar);
+        m_onOpenSettings = std::move(onOpenSettings);
+        m_isPinned = std::move(isPinned);
+        m_isTopBarOpen = std::move(isTopBarOpen);
+    }
+
+    HWND Window() const { return m_hwnd; }
+    bool IsVisible() const { return m_visible && m_visSpring.value > 0.01; }
+    bool IsWanted() const { return m_wanted; }
+    bool IsBaseWanted() const { return m_baseWanted; }
+    bool IsHovered() const { return m_hovered; }
+    bool IsTrackChangeActive() const {
+        return (m_popupWanted && m_popupCur.kind == PopupKind::TrackChange) ||
+               (m_popupSpring.value > 0.01 && m_popupCur.kind == PopupKind::TrackChange);
+    }
+    bool IsPopupActive() const { return m_popupWanted || m_popupSpring.value > 0.01; }
+    bool IsStandalonePopup() const {
+        return !m_baseWanted && (m_popupWanted || (m_visible && m_visSpring.value > 0.01));
+    }
+    int StandalonePopupHeight() const {
+        if (m_popupCur.kind == PopupKind::Volume || m_popupCur.kind == PopupKind::Brightness) {
+            return (int)std::ceil(32.0f * m_scale);
+        }
+        if (m_popupCur.kind == PopupKind::Alert && !m_popupCur.sub.empty()) {
+            return (int)std::ceil(44.0f * m_scale);
+        }
+        return (int)std::ceil(36.0f * m_scale);
+    }
+    void SetPopupStackAnchor(POINT anchor, bool stackUp) {
+        m_stackAnchor = anchor;
+        m_stackUp = stackUp;
+    }
+    void PrepareWorkArea(const RECT& workArea, float baseScale) {
+        if (workArea.right > workArea.left && workArea.bottom > workArea.top) {
+            m_workArea = workArea;
+        }
+        m_baseScale = std::max(0.5f, baseScale);
+        const float sizeMult = std::clamp(g_settings.islandDynamicPillSize,
+                                          kDynamicPillSizeMin, kDynamicPillSizeMax) / 100.0f;
+        m_scale = std::max(0.55f, m_baseScale * sizeMult);
+    }
+    RECT PillScreenRect() const { return m_pillScreenRect; }
+    RECT RestPillScreenRect() const {
+        return (m_restPillScreenRect.right > m_restPillScreenRect.left &&
+                m_restPillScreenRect.bottom > m_restPillScreenRect.top)
+                   ? m_restPillScreenRect
+                   : m_pillScreenRect;
+    }
+    bool IsEdgeTucked() const { return m_edgeTucked; }
+    bool IsEdgeTuckedSettled() const {
+        return m_edgeTucked && !m_popupWanted && m_edgeHideSpring.value >= 0.99;
+    }
+    double EdgeWakeAt() const { return m_edgeWakeAt; }
+    double RemainingEdgeHideSeconds(double now) const {
+        const int timeout = std::clamp(g_settings.islandDynamicPillHideTimeout,
+                                       kDynamicPillHideTimeoutMin,
+                                       kDynamicPillHideTimeoutMax);
+        if (timeout <= 0 || !m_baseWanted || m_popupWanted || m_useStackAnchor) {
+            return -1.0;
+        }
+        const double ref = m_edgeWakeAt > 0.0 ? m_edgeWakeAt : now;
+        return std::max(0.0, (double)timeout - (now - ref));
+    }
+    void WakeFromEdgeHide(double now) {
+        m_edgeWakeAt = now;
+        if (m_edgeTucked) {
+            m_edgeTucked = false;
+            m_drawnKey.clear();
+            StartIslandAnimation();
+        }
+    }
+    bool CheckEdgeHideTimeout(double now) {
+        const int timeout = std::clamp(g_settings.islandDynamicPillHideTimeout,
+                                       kDynamicPillHideTimeoutMin,
+                                       kDynamicPillHideTimeoutMax);
+        if (timeout <= 0) {
+            if (m_edgeTucked) {
+                m_edgeTucked = false;
+                m_drawnKey.clear();
+                StartIslandAnimation();
+            }
+            return false;
+        }
+        if (!m_baseWanted || !m_wanted || m_popupWanted || m_useStackAnchor ||
+            m_hovered || m_pressed) {
+            return false;
+        }
+        if (m_edgeWakeAt <= 0.0) {
+            m_edgeWakeAt = now;
+            return false;
+        }
+        if ((now - m_edgeWakeAt) >= (double)timeout) {
+            if (!m_edgeTucked) {
+                m_edgeTucked = true;
+                m_drawnKey.clear();
+                StartIslandAnimation();
+            }
+            return true;
+        }
+        return false;
+    }
+    POINT AnchorCenterForExpanded(float scale) const {
+        const RECT r = RestPillScreenRect();
+        if (m_baseWanted && r.right > r.left && r.bottom > r.top) {
+            const bool bottom = g_settings.islandCollapsedPillPos >= 3;
+            return {(r.left + r.right) / 2, bottom ? r.bottom : r.top};
+        }
+        return ComputeDefaultAnchor(m_workArea, scale);
+    }
+    bool IsAtBottom() const { return g_settings.islandCollapsedPillPos >= 3; }
+
+    static POINT ComputeDefaultAnchor(const RECT& work, float scale) {
+        const int pos = std::clamp(g_settings.islandCollapsedPillPos, 0, 5);
+        const int marginPx = std::clamp(g_settings.islandDynamicPillMargin,
+                                        kDynamicPillMarginMin, kDynamicPillMarginMax);
+        const LONG marginY = (LONG)std::round((float)marginPx * scale);
+        const LONG marginX = (LONG)std::round((float)std::max(10, marginPx + 6) * scale);
+        const LONG cx = (work.left + work.right) / 2;
+        const LONG x = (pos == 1 || pos == 4) ? (work.left + marginX + (LONG)std::round(80.0f * scale))
+                     : (pos == 2 || pos == 5) ? (work.right - marginX - (LONG)std::round(80.0f * scale))
+                                              : cx;
+        const LONG y = (pos >= 3) ? (work.bottom - marginY) : (work.top + marginY);
+        return {x, y};
+    }
+
+    void SyncState(bool wanted,
+                   const RECT& workArea,
+                   float scale,
+                   const DynamicPillFeed& feed,
+                   HWND behindHwnd = nullptr) {
+        const bool workValid = (workArea.right > workArea.left && workArea.bottom > workArea.top);
+        const bool hadValidWork = (m_workArea.right > m_workArea.left && m_workArea.bottom > m_workArea.top);
+        const bool wasWanted = m_wanted;
+        const bool wasBaseWanted = m_baseWanted;
+        const bool wasVisible = m_visible;
+        m_baseWanted = wanted && workValid;
+        const bool standaloneActive = !m_baseWanted && m_popupWanted;
+        m_wanted = (m_baseWanted || standaloneActive) && workValid;
+        m_useStackAnchor = !m_baseWanted && (m_popupWanted || m_useStackAnchor);
+        if (m_baseWanted) m_useStackAnchor = false;
+        m_behindHwnd = m_useStackAnchor ? nullptr : behindHwnd;
+        if (workValid) m_workArea = workArea;
+        m_baseScale = std::max(0.5f, scale);
+        const float sizeMult = std::clamp(g_settings.islandDynamicPillSize,
+                                          kDynamicPillSizeMin, kDynamicPillSizeMax) / 100.0f;
+        m_scale = std::max(0.55f, m_baseScale * sizeMult);
+        m_feed = feed;
+        if (g_settings.islandDynamicPillHideTimeout <= 0 && m_edgeTucked) {
+            m_edgeTucked = false;
+        }
+        if (m_baseWanted && workValid && !m_useStackAnchor &&
+            (m_restPillScreenRect.right <= m_restPillScreenRect.left ||
+             m_restPillScreenRect.bottom <= m_restPillScreenRect.top)) {
+            const float pad = std::round(16.0f * m_scale);
+            const SIZE stageSz{(LONG)std::ceil(340.0f * m_scale + pad * 2.0f),
+                               (LONG)std::ceil(56.0f * m_scale + pad * 2.0f)};
+            const int pos = std::clamp(g_settings.islandCollapsedPillPos, 0, 5);
+            const bool atBottom = (pos >= 3);
+            const bool atLeft = (pos == 1 || pos == 4);
+            const bool atRight = (pos == 2 || pos == 5);
+            const auto [rx, ry] = ComputeRestStageOrigin();
+            const auto [rw, rh] = ComputeTargetDims();
+            const float rl = atLeft  ? pad
+                           : atRight ? (stageSz.cx - pad - rw)
+                                     : (stageSz.cx - rw) * 0.5f;
+            const float rt = atBottom ? (stageSz.cy - pad - rh) : pad;
+            m_restPillScreenRect = {
+                rx + (LONG)std::floor(rl),
+                ry + (LONG)std::floor(rt),
+                rx + (LONG)std::ceil(rl + rw),
+                ry + (LONG)std::ceil(rt + rh)};
+        }
+        if (m_baseWanted && !wasBaseWanted) {
+            m_edgeTucked = false;
+            m_edgeWakeAt = NowSeconds();
+            if (!wasVisible || m_visSpring.value < 0.15) {
+                m_edgeHideSpring.Reset(0.0);
+                if (m_springsInit && workValid) {
+                    const auto [rx, ry] = ComputeRestStageOrigin();
+                    m_stageXSpring.Reset((double)rx);
+                    m_stageYSpring.Reset((double)ry);
+                }
+            }
+            if (m_onArmHideTimer) m_onArmHideTimer();
+        }
+        if (feed.mediaThumbSerial != m_mediaArtSerial && feed.mediaThumbBytes &&
+            !feed.mediaThumbBytes->empty()) {
+            m_mediaArtSerial = feed.mediaThumbSerial;
+            m_mediaArtBytes = *feed.mediaThumbBytes;
+            m_mediaArtBmp = nullptr;
+            m_mediaArtBrush = nullptr;
+            m_mediaArtBrushSrc = nullptr;
+            m_hasMediaArtAccent = false;
+        } else if (!feed.mediaPresent) {
+            m_mediaArtSerial = 0;
+            m_mediaArtBytes.clear();
+            m_mediaArtBmp = nullptr;
+            m_mediaArtBrush = nullptr;
+            m_mediaArtBrushSrc = nullptr;
+            m_hasMediaArtAccent = false;
+        }
+        if (m_wanted) {
+            EnsureWindow();
+            if (!m_visible && m_hwnd) {
+                m_visible = true;
+            }
+            if (!m_springsInit || !hadValidWork) {
+                const auto [tw, th] = ComputeTargetDims();
+                if (!m_springsInit) {
+                    m_wSpring.Reset(tw);
+                    m_hSpring.Reset(th);
+                    m_hoverScaleSpring.Reset(1.0);
+                    m_pressSpring.Reset(1.0);
+                    m_hoverGlowSpring.Reset(0.0);
+                    m_visSpring.Reset(0.0);
+                    m_popupSpring.Reset(0.0);
+                    m_popupSwapSpring.Reset(1.0);
+                    m_barSpring.Reset(0.0);
+                    m_modeFadeSpring.Reset(1.0);
+                    m_waveEnvSpring.Reset(feed.mediaPlaying ? 1.0 : 0.0);
+                    m_edgeHideSpring.Reset(0.0);
+                    m_edgeTucked = false;
+                    m_edgeWakeAt = NowSeconds();
+                    m_curMode = ResolveMode();
+                    m_prevMode = m_curMode;
+                    m_springsInit = true;
+                }
+                const auto [tx, ty] = ComputeTargetStageOrigin();
+                m_stageXSpring.Reset((double)tx);
+                m_stageYSpring.Reset((double)ty);
+            }
+            if (!wasWanted) StartIslandAnimation();
+        }
+    }
+
+    void ShowVolume(int percent, bool muted, double durationSec) {
+        const int lvl = std::clamp(percent, 0, 100);
+        const double barTgt = muted ? 0.0 : (lvl / 100.0);
+        const double now = NowSeconds();
+        const bool sameLive =
+            m_popupWanted && m_popupCur.kind == PopupKind::Volume;
+        const bool popupVisible = m_popupSpring.value > 0.05;
+        if (sameLive) {
+            m_popupCur.level = lvl;
+            m_popupCur.muted = muted;
+            m_popupCur.glyph = VolumeGlyphFor(lvl, muted);
+            m_popupCur.color = muted ? 0xFF453A : 0x64D2FF;
+            m_barSpring.target = barTgt;
+            if (!popupVisible) m_barSpring.Reset(barTgt);
+        } else {
+            PopupSnapshot next;
+            next.kind = PopupKind::Volume;
+            next.level = lvl;
+            next.muted = muted;
+            next.glyph = VolumeGlyphFor(lvl, muted);
+            next.color = muted ? 0xFF453A : 0x64D2FF;
+            next.barShown = barTgt;
+            CommitIncomingPopup(std::move(next), false);
+            m_barSpring.Reset(barTgt);
+        }
+        m_popupWanted = true;
+        m_popupExpiresAt = now + std::clamp(durationSec, 1.0, 10.0);
+        ActivateForPopup();
+        m_drawnKey.clear();
+        StartIslandAnimation();
+    }
+
+    void ShowBrightness(int percent, double durationSec) {
+        const int lvl = std::clamp(percent, 0, 100);
+        const double barTgt = lvl / 100.0;
+        const double now = NowSeconds();
+        const bool sameLive =
+            m_popupWanted && m_popupCur.kind == PopupKind::Brightness;
+        const bool popupVisible = m_popupSpring.value > 0.05;
+        if (sameLive) {
+            m_popupCur.level = lvl;
+            m_popupCur.muted = false;
+            m_barSpring.target = barTgt;
+            if (!popupVisible) m_barSpring.Reset(barTgt);
+        } else {
+            PopupSnapshot next;
+            next.kind = PopupKind::Brightness;
+            next.level = lvl;
+            next.muted = false;
+            next.glyph = 0xE706;
+            next.color = 0xFFD60A;
+            next.barShown = barTgt;
+            CommitIncomingPopup(std::move(next), false);
+            m_barSpring.Reset(barTgt);
+        }
+        m_popupWanted = true;
+        m_popupExpiresAt = now + std::clamp(durationSec, 1.0, 10.0);
+        ActivateForPopup();
+        m_drawnKey.clear();
+        StartIslandAnimation();
+    }
+
+    void ShowAlert(WCHAR glyph,
+                   int color,
+                   const std::wstring& title,
+                   const std::wstring& sub,
+                   double durationSec) {
+        const double now = NowSeconds();
+        const bool sameAlert =
+            m_popupWanted && m_popupCur.kind == PopupKind::Alert &&
+            m_popupCur.glyph == glyph && m_popupCur.title == title &&
+            m_popupCur.sub == sub && m_popupCur.color == color;
+        if (!sameAlert) {
+            PopupSnapshot next;
+            next.kind = PopupKind::Alert;
+            next.glyph = glyph;
+            next.color = color;
+            next.title = title;
+            next.sub = sub;
+            CommitIncomingPopup(std::move(next), false);
+        }
+        m_popupWanted = true;
+        m_popupExpiresAt = now + std::clamp(durationSec, 1.2, 10.0);
+        ActivateForPopup();
+        m_drawnKey.clear();
+        StartIslandAnimation();
+    }
+
+    void ShowTrackChange(const std::wstring& title,
+                         const std::wstring& artist,
+                         const std::wstring& source,
+                         const std::vector<BYTE>& thumbBytes,
+                         UINT thumbSerial,
+                         bool artLoading,
+                         double durationSec) {
+        const double now = NowSeconds();
+        const bool sameTrack =
+            m_popupWanted && m_popupCur.kind == PopupKind::TrackChange &&
+            m_trackTitle == title && m_trackSource == source;
+        if (!sameTrack) {
+            PopupSnapshot next;
+            next.kind = PopupKind::TrackChange;
+            next.title = title;
+            next.sub = artist;
+            next.source = source;
+            CommitIncomingPopup(std::move(next), true);
+            m_trackTitle = title;
+            m_trackArtist = artist;
+            m_trackSource = source;
+            m_trackThumbSerial = thumbSerial;
+            m_trackThumbBytes = thumbBytes;
+            m_trackThumbBmp = nullptr;
+            m_trackThumbBrush = nullptr;
+            m_trackThumbBrushSrc = nullptr;
+            m_hasTrackArtAccent = false;
+            m_trackArtLoading = artLoading;
+            m_trackArtRevealAt = (!thumbBytes.empty() && !artLoading) ? now : 0.0;
+            m_trackMarqueeStart = now;
+        } else {
+            m_trackArtLoading = artLoading;
+            const bool hadArt = m_trackThumbBmp || !m_trackThumbBytes.empty();
+            if (thumbSerial != m_trackThumbSerial && !thumbBytes.empty()) {
+                m_trackThumbSerial = thumbSerial;
+                m_trackThumbBytes = thumbBytes;
+                m_trackThumbBmp = nullptr;
+                m_trackThumbBrush = nullptr;
+                m_trackThumbBrushSrc = nullptr;
+                m_hasTrackArtAccent = false;
+                m_trackArtRevealAt = (!artLoading && !hadArt) ? now : 0.0;
+            }
+        }
+        m_popupWanted = true;
+        m_popupExpiresAt = now + std::clamp(durationSec, 1.5, 12.0);
+        ActivateForPopup();
+        m_drawnKey.clear();
+        StartIslandAnimation();
+    }
+
+    void UpdateTrackArt(const std::wstring& title,
+                        const std::wstring& source,
+                        const std::vector<BYTE>& thumbBytes,
+                        UINT thumbSerial,
+                        bool artLoading) {
+        if (!m_popupWanted || m_popupCur.kind != PopupKind::TrackChange ||
+            m_trackTitle != title || m_trackSource != source) {
+            return;
+        }
+        const bool wasLoading = m_trackArtLoading;
+        const bool hadArtVisible = !m_trackArtLoading && (m_trackThumbBmp || !m_trackThumbBytes.empty());
+        m_trackArtLoading = artLoading;
+        if (thumbSerial != m_trackThumbSerial && !thumbBytes.empty()) {
+            m_trackThumbSerial = thumbSerial;
+            m_trackThumbBytes = thumbBytes;
+            m_trackThumbBmp = nullptr;
+            m_trackThumbBrush = nullptr;
+            m_trackThumbBrushSrc = nullptr;
+            m_hasTrackArtAccent = false;
+            m_trackArtRevealAt = (!artLoading && !hadArtVisible) ? NowSeconds() : 0.0;
+            m_drawnKey.clear();
+            StartIslandAnimation();
+        } else if (wasLoading && !artLoading &&
+                   (m_trackThumbBmp || !m_trackThumbBytes.empty()) && m_trackArtRevealAt <= 0.0) {
+            m_trackArtRevealAt = NowSeconds();
+            m_drawnKey.clear();
+            StartIslandAnimation();
+        }
+    }
+
+    void ClearPopup() {
+        m_popupWanted = false;
+        m_popupExpiresAt = 0.0;
+    }
+
+    void ClearTrackChange() {
+        ClearPopup();
+    }
+
+    bool Animate(double dt) {
+        if (!m_visible && !m_wanted) return false;
+        const double now = NowSeconds();
+
+        if (m_popupWanted && m_popupExpiresAt > 0.0 && now >= m_popupExpiresAt) {
+            m_popupWanted = false;
+            if (!m_baseWanted) {
+                m_wanted = false;
+            } else {
+                // Popup ended over the collapsed pill: start edge-hide countdown fresh.
+                m_edgeWakeAt = now;
+                if (m_onArmHideTimer) m_onArmHideTimer();
+            }
+        }
+        if (!m_baseWanted && !m_popupWanted) {
+            m_wanted = false;
+        }
+        if (m_baseWanted && m_wanted && !m_popupWanted && !m_useStackAnchor &&
+            !m_edgeTucked && g_settings.islandDynamicPillHideTimeout > 0) {
+            CheckEdgeHideTimeout(now);
+        } else if (g_settings.islandDynamicPillHideTimeout <= 0 && m_edgeTucked) {
+            m_edgeTucked = false;
+        }
+
+        // Hover-to-expand trigger: when tucked into the screen edge, hovering opens
+        // the full unified Island directly (never expanding the collapsed pill first).
+        const bool allowHoverExpand =
+            (g_settings.islandCollapsedPillExpand == 0) || m_edgeTucked;
+        const double hoverDelay = m_edgeTucked ? 0.055 : 0.095;
+        if (m_baseWanted && m_wanted && m_hovered && allowHoverExpand &&
+            m_hoverEnteredAt > 0.0 && !m_expandFired &&
+            (now - m_hoverEnteredAt) >= hoverDelay) {
+            m_expandFired = true;
+            if (m_onExpand) m_onExpand();
+        }
+
+        const double animDt = dt * (std::clamp(g_settings.islandDynamicPillAnimSpeed,
+                                               kDynamicPillAnimSpeedMin, kDynamicPillAnimSpeedMax) / 100.0);
+
+        // Edge-hide tuck spring (0.0 = resting visible pill, 1.0 = tucked flush into edge).
+        // Keep pinned at 1.0 while fading out on direct edge->Island open so no pill flashes.
+        m_edgeHideSpring.target =
+            (m_edgeTucked && !m_popupWanted && !m_useStackAnchor) ? 1.0 : 0.0;
+        bool springMoving = m_edgeHideSpring.Step(
+            animDt, m_edgeTucked ? 210.0 : 320.0, m_edgeTucked ? 26.0 : 27.0);
+
+        // Unified popup blend spring (Dynamic Pill <-> Popup) + smooth popup-to-popup crossfade.
+        // In standalone popup mode (!m_baseWanted), keep popupSpring pinned at 1.0 while fading out
+        // so base clock/media content never flashes during dismiss.
+        m_popupSpring.target = (m_popupWanted || !m_baseWanted) ? 1.0 : 0.0;
+        springMoving |= m_popupSpring.Step(
+            animDt, m_popupWanted ? 340.0 : 210.0, m_popupWanted ? 26.0 : 27.0);
+
+        m_popupSwapSpring.target = 1.0;
+        springMoving |= m_popupSwapSpring.Step(animDt, 300.0, 27.0);
+        if (m_popupSwapSpring.value >= 0.995 && m_popupPrev.hasContent()) {
+            m_popupSwapSpring.Reset(1.0);
+            m_popupPrev = {};
+            m_prevTrackThumbBmp = nullptr;
+            m_prevTrackThumbBrush = nullptr;
+            m_prevTrackThumbBrushSrc = nullptr;
+        }
+
+        // Smooth level bar spring for Volume / Brightness popups.
+        if (m_popupCur.kind == PopupKind::Volume || m_popupCur.kind == PopupKind::Brightness) {
+            m_barSpring.target =
+                m_popupCur.muted ? 0.0 : std::clamp(m_popupCur.level / 100.0, 0.0, 1.0);
+            springMoving |= m_barSpring.Step(animDt, 340.0, 28.0);
+            m_popupCur.barShown = m_barSpring.value;
+        }
+
+        // Visibility spring (smooth crossfade with expanded unified Island).
+        m_visSpring.target = m_wanted ? 1.0 : 0.0;
+        springMoving |= m_visSpring.Step(
+            animDt, m_wanted ? 340.0 : 280.0, m_wanted ? 27.0 : 28.0);
+
+        // Workspace 1 hover scale (1.0 -> 1.025) + hover border glow + tactile press bounce.
+        m_hoverScaleSpring.target = (m_wanted && m_hovered && !m_edgeTucked) ? 1.025 : 1.0;
+        springMoving |= m_hoverScaleSpring.Step(animDt, 360.0, 26.0);
+        m_hoverGlowSpring.target = (m_wanted && m_hovered) ? 1.0 : 0.0;
+        springMoving |= m_hoverGlowSpring.Step(animDt, 300.0, 26.0);
+        m_pressSpring.target = m_pressed ? 0.955 : 1.0;
+        springMoving |= m_pressSpring.Step(animDt, m_pressed ? 520.0 : 380.0, m_pressed ? 28.0 : 22.0);
+
+        // Smooth mode/activity crossfade when ResolveMode() switches.
+        const ResolvedMode mode = ResolveMode();
+        if (mode != m_curMode) {
+            m_prevMode = m_curMode;
+            m_curMode = mode;
+            m_modeFadeSpring.Reset(0.0);
+        }
+        m_modeFadeSpring.target = 1.0;
+        springMoving |= m_modeFadeSpring.Step(animDt, 320.0, 28.0);
+
+        // Smooth waveform attack/decay envelope on play/pause.
+        m_waveEnvSpring.target = (m_feed.mediaPresent && m_feed.mediaPlaying) ? 1.0 : 0.0;
+        springMoving |= m_waveEnvSpring.Step(animDt, m_feed.mediaPlaying ? 260.0 : 180.0, 24.0);
+
+        // Smooth stage position glide when user changes islandCollapsedPillPos live.
+        const auto [tgtStageX, tgtStageY] = ComputeTargetStageOrigin();
+        m_stageXSpring.target = (double)tgtStageX;
+        m_stageYSpring.target = (double)tgtStageY;
+        springMoving |= m_stageXSpring.Step(animDt, 260.0, 26.0);
+        springMoving |= m_stageYSpring.Step(animDt, 260.0, 26.0);
+
+        // Target pill dimensions: smoothly interpolate Base <-> Popup (and PrevPopup <-> CurPopup).
+        const auto [baseW, baseH] = ComputeTargetDims();
+        const auto [curPopW, curPopH] = ComputePopupDims(m_popupCur);
+        double popW = curPopW > 0.0f ? curPopW : baseW;
+        double popH = curPopH > 0.0f ? curPopH : baseH;
+        if (m_popupPrev.hasContent() && m_popupSwapSpring.value < 0.995) {
+            const auto [prevPopW, prevPopH] = ComputePopupDims(m_popupPrev);
+            if (prevPopW > 0.0f && prevPopH > 0.0f) {
+                const double sw = std::clamp(m_popupSwapSpring.value, 0.0, 1.0);
+                const double swSmooth = sw * sw * (3.0 - 2.0 * sw);
+                popW = prevPopW + (popW - prevPopW) * swSmooth;
+                popH = prevPopH + (popH - prevPopH) * swSmooth;
+            }
+        }
+        const double pb = std::clamp(m_popupSpring.value, 0.0, 1.0);
+        const double tgtW = baseW + (popW - baseW) * pb;
+        const double tgtH = baseH + (popH - baseH) * pb;
+
+        // Exact Workspace 1 per-axis stiffness/damping:
+        // expanding 380/26, collapsing 200/28, steady 280/24.
+        m_wSpring.target = tgtW;
+        m_hSpring.target = tgtH;
+        const bool wGrow = m_wSpring.target > m_wSpring.value + 0.5;
+        const bool wShrink = m_wSpring.target < m_wSpring.value - 0.5;
+        const bool hGrow = m_hSpring.target > m_hSpring.value + 0.5;
+        const bool hShrink = m_hSpring.target < m_hSpring.value - 0.5;
+        springMoving |= m_wSpring.Step(animDt, wGrow ? 380.0 : (wShrink ? 200.0 : 280.0),
+                                       wGrow ? 26.0 : (wShrink ? 28.0 : 24.0));
+        springMoving |= m_hSpring.Step(animDt, hGrow ? 380.0 : (hShrink ? 200.0 : 280.0),
+                                       hGrow ? 26.0 : (hShrink ? 28.0 : 24.0));
+
+        // Release transient popup resources once popup morph fully settles back to 0.
+        if (!m_popupWanted && m_popupSpring.value <= 0.005) {
+            m_popupSpring.Reset(0.0);
+            m_popupSwapSpring.Reset(1.0);
+            m_popupCur = {};
+            m_popupPrev = {};
+            m_trackThumbBmp = nullptr;
+            m_trackThumbBrush = nullptr;
+            m_trackThumbBrushSrc = nullptr;
+            m_trackThumbBytes.clear();
+            m_trackThumbBytes.shrink_to_fit();
+            m_prevTrackThumbBmp = nullptr;
+            m_prevTrackThumbBrush = nullptr;
+            m_prevTrackThumbBrushSrc = nullptr;
+            m_trackTitle.clear();
+            m_trackArtist.clear();
+            m_trackSource.clear();
+            m_trackArtLoading = false;
+        }
+
+        if (!m_wanted && m_visSpring.value <= 0.008) {
+            m_visSpring.Reset(0.0);
+            m_visible = false;
+            m_hovered = false;
+            m_pressed = false;
+            m_tracking = false;
+            m_expandFired = false;
+            m_hoverEnteredAt = 0.0;
+            m_useStackAnchor = false;
+            if (!m_popupWanted) {
+                m_popupSpring.Reset(0.0);
+                m_popupSwapSpring.Reset(1.0);
+                m_popupCur = {};
+                m_popupPrev = {};
+                m_trackThumbBmp = nullptr;
+                m_trackThumbBrush = nullptr;
+                m_trackThumbBrushSrc = nullptr;
+                m_trackThumbBytes.clear();
+                m_trackThumbBytes.shrink_to_fit();
+                m_prevTrackThumbBmp = nullptr;
+                m_prevTrackThumbBrush = nullptr;
+                m_prevTrackThumbBrushSrc = nullptr;
+                m_trackTitle.clear();
+                m_trackArtist.clear();
+                m_trackSource.clear();
+                m_trackArtLoading = false;
+            }
+            m_liquid.Hide();
+            m_trackLayer = nullptr;
+            m_trackLayerTarget = nullptr;
+            m_canvas.TrimBitmaps();
+            m_drawnKey.clear();
+            if (m_hwnd) ShowWindow(m_hwnd, SW_HIDE);
+            return false;
+        }
+
+        const bool hoverWaiting = m_baseWanted && m_wanted && m_hovered &&
+                                  ((g_settings.islandCollapsedPillExpand == 0) || m_edgeTucked) &&
+                                  !m_expandFired;
+        const bool tuckedSettled =
+            m_edgeTucked && !m_popupWanted && m_edgeHideSpring.value >= 0.99;
+        const bool isTrackCur = (m_popupCur.kind == PopupKind::TrackChange);
+        const bool hasWaveform =
+            !tuckedSettled && (pb < 0.95) && (mode == ResolvedMode::Media && m_waveEnvSpring.value > 0.02);
+        const bool hasPrivacyPulse =
+            !tuckedSettled && (pb < 0.95) && (m_feed.micActive || m_feed.camActive);
+        const bool hasNotiPulse = !tuckedSettled && (pb < 0.95) && m_feed.hasNotification;
+        const bool hasChargePulse =
+            !tuckedSettled && (pb < 0.95) && (mode == ResolvedMode::Battery && m_feed.batteryCharging);
+        const bool hasTrackSpinner = (pb > 0.02) && isTrackCur && m_trackArtLoading;
+        const bool hasTrackMarquee = (pb > 0.02) && isTrackCur && TrackTitleScrolls();
+        const bool ambient = hasWaveform || hasPrivacyPulse || hasNotiPulse ||
+                             hasChargePulse || hasTrackSpinner || hasTrackMarquee;
+
+        // Protect FPS pacing per windhawk-perf-checklist:
+        // full 60 FPS during springs / scrolling marquee; pace ambient & static popup hold.
+        if (!springMoving && !hoverWaiting && !hasTrackMarquee) {
+            if (ambient) {
+                if (now - m_lastAmbientAt < AmbientSpinInterval()) {
+                    return true;
+                }
+                m_lastAmbientAt = now;
+            } else if (m_popupWanted) {
+                if (now - m_lastAmbientAt < 0.05) {
+                    return true;
+                }
+                m_lastAmbientAt = now;
+            }
+        }
+
+        Render(now);
+        return springMoving || hoverWaiting || ambient || m_popupWanted;
+    }
+
+    void Destroy() {
+        m_liquid.Destroy();
+        m_trackLayer = nullptr;
+        m_trackLayerTarget = nullptr;
+        m_mediaArtBmp = nullptr;
+        m_mediaArtBrush = nullptr;
+        m_mediaArtBrushSrc = nullptr;
+        m_hasMediaArtAccent = false;
+        m_mediaArtBytes.clear();
+        m_mediaArtBytes.shrink_to_fit();
+        m_trackThumbBmp = nullptr;
+        m_trackThumbBrush = nullptr;
+        m_trackThumbBrushSrc = nullptr;
+        m_hasTrackArtAccent = false;
+        m_trackThumbBytes.clear();
+        m_trackThumbBytes.shrink_to_fit();
+        m_prevTrackThumbBmp = nullptr;
+        m_prevTrackThumbBrush = nullptr;
+        m_prevTrackThumbBrushSrc = nullptr;
+        m_popupCur = {};
+        m_popupPrev = {};
+        m_popupWanted = false;
+        m_iconFmt = nullptr;
+        m_smallIconFmt = nullptr;
+        m_valFmt = nullptr;
+        m_subFmt = nullptr;
+        m_trackFmt = nullptr;
+        m_tabular = nullptr;
+        m_fmtScale = 0.0f;
+        m_drawnKey.clear();
+        m_canvas.Destroy();
+        if (m_hwnd) {
+            DestroyWindow(m_hwnd);
+            m_hwnd = nullptr;
+        }
+        m_visible = false;
+        m_wanted = false;
+        m_hovered = false;
+        m_tracking = false;
+        m_springsInit = false;
+        m_edgeTucked = false;
+        m_edgeWakeAt = 0.0;
+        m_restPillScreenRect = {};
+    }
+
+    LRESULT HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
+        if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+        if (msg == WM_NCHITTEST) {
+            if (!m_visible || m_visSpring.value <= 0.05) return HTTRANSPARENT;
+            POINT pt{(short)LOWORD(lParam), (short)HIWORD(lParam)};
+            RECT hit = m_pillScreenRect;
+            const int padX = (int)std::round(8.0f * m_scale);
+            const int padY = (int)std::round(6.0f * m_scale);
+            InflateRect(&hit, padX, padY);
+            // Fitts's Law unified screen-edge activation zone: pushing the mouse
+            // straight to the top/bottom edge over the pill (or tucked handle) always hits it.
+            if (m_workArea.bottom > m_workArea.top) {
+                if (m_baseWanted) {
+                    const RECT rest = RestPillScreenRect();
+                    if (rest.right > rest.left) {
+                        hit.left = std::min(hit.left, rest.left - padX);
+                        hit.right = std::max(hit.right, rest.right + padX);
+                    }
+                    const LONG edgeThick = (LONG)std::round(10.0f * m_baseScale);
+                    if (IsAtBottom()) {
+                        hit.bottom = std::max(hit.bottom, m_workArea.bottom);
+                        hit.top = std::min(hit.top, m_workArea.bottom - edgeThick);
+                    } else {
+                        hit.top = std::min(hit.top, m_workArea.top);
+                        hit.bottom = std::max(hit.bottom, m_workArea.top + edgeThick);
+                    }
+                } else {
+                    if (IsAtBottom()) hit.bottom = std::max(hit.bottom, m_workArea.bottom);
+                    else hit.top = std::min(hit.top, m_workArea.top);
+                }
+            }
+            return PtInRect(&hit, pt) ? HTCLIENT : HTTRANSPARENT;
+        }
+        if (msg == WM_MOUSEMOVE) {
+            if (!m_tracking && m_hwnd) {
+                TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, m_hwnd, 0};
+                TrackMouseEvent(&tme);
+                m_tracking = true;
+            }
+            if (!m_hovered) {
+                const double now = NowSeconds();
+                m_hovered = true;
+                m_hoverEnteredAt = now;
+                m_expandFired = false;
+                StartIslandAnimation();
+            }
+            return 0;
+        }
+        if (msg == WM_MOUSELEAVE) {
+            m_tracking = false;
+            if (m_hovered || m_pressed) {
+                m_hovered = false;
+                m_pressed = false;
+                m_hoverEnteredAt = 0.0;
+                m_expandFired = false;
+                if (m_baseWanted) {
+                    m_edgeWakeAt = NowSeconds();
+                    if (m_onArmHideTimer) m_onArmHideTimer();
+                }
+                StartIslandAnimation();
+            }
+            NotifyUnifiedClusterMouseLeave();
+            return 0;
+        }
+        if (msg == WM_LBUTTONDOWN) {
+            m_pressed = true;
+            StartIslandAnimation();
+            return 0;
+        }
+        if (msg == WM_LBUTTONUP) {
+            const bool fire = m_pressed;
+            m_pressed = false;
+            StartIslandAnimation();
+            if (fire) {
+                if (m_baseWanted) {
+                    m_expandFired = true;
+                    if (m_onExpand) m_onExpand();
+                } else if (m_popupCur.kind == PopupKind::TrackChange && m_onExpand) {
+                    m_onExpand();
+                } else {
+                    ClearPopup();
+                }
+            }
+            return 0;
+        }
+        if (msg == WM_CAPTURECHANGED) {
+            if (m_pressed) {
+                m_pressed = false;
+                StartIslandAnimation();
+            }
+            return 0;
+        }
+        if (msg == WM_MOUSEWHEEL) {
+            const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+            if (delta != 0) {
+                if (m_popupWanted && m_popupCur.kind == PopupKind::Volume && m_onVolumeWheel) {
+                    m_onVolumeWheel(delta > 0 ? 1 : -1);
+                    return 0;
+                }
+                if (m_onWheel &&
+                    (m_feed.mediaPresent ||
+                     (m_popupWanted && m_popupCur.kind == PopupKind::TrackChange))) {
+                    m_onWheel(delta > 0 ? 1 : -1);
+                    return 0;
+                }
+            }
+            return 0;
+        }
+        if (msg == WM_RBUTTONUP) {
+            POINT pt{};
+            GetCursorPos(&pt);
+            ShowContextMenu(pt);
+            return 0;
+        }
+        return DefWindowProcW(m_hwnd, msg, wParam, lParam);
+    }
+
+   private:
+    enum class PopupKind {
+        None,
+        Volume,
+        Brightness,
+        Alert,
+        TrackChange,
+    };
+
+    struct PopupSnapshot {
+        PopupKind kind = PopupKind::None;
+        int level = 0;
+        bool muted = false;
+        WCHAR glyph = 0;
+        int color = 0x64D2FF;
+        std::wstring title;
+        std::wstring sub;
+        std::wstring source;
+        double barShown = 0.0;
+        mutable float cachedW = 0.0f;
+        mutable float cachedH = 0.0f;
+        mutable float cachedScale = 0.0f;
+        bool hasContent() const { return kind != PopupKind::None; }
+    };
+
+    static WCHAR VolumeGlyphFor(int lvl, bool muted) {
+        if (muted) return 0xE74F;
+        if (lvl <= 0) return 0xE992;
+        if (lvl < 35) return 0xE993;
+        if (lvl < 70) return 0xE994;
+        return 0xE995;
+    }
+
+    static D2D1_COLOR_F PopupRgbColor(int rgb, float alpha) {
+        return D2D1::ColorF(((rgb >> 16) & 0xFF) / 255.0f,
+                            ((rgb >> 8) & 0xFF) / 255.0f,
+                            (rgb & 0xFF) / 255.0f, alpha);
+    }
+
+    void CommitIncomingPopup(PopupSnapshot next, bool preservePrevTrackBmp) {
+        if (m_popupSpring.value > 0.05 && m_popupCur.hasContent()) {
+            m_popupPrev = m_popupCur;
+            if (m_popupPrev.kind == PopupKind::Volume ||
+                m_popupPrev.kind == PopupKind::Brightness) {
+                m_popupPrev.barShown = m_barSpring.value;
+            }
+            if (m_popupPrev.kind == PopupKind::TrackChange) {
+                m_prevTrackThumbBmp = m_trackThumbBmp;
+                m_prevTrackThumbBrush = m_trackThumbBrush;
+                m_prevTrackThumbBrushSrc = m_trackThumbBrushSrc;
+                if (!preservePrevTrackBmp) {
+                    m_trackThumbBmp = nullptr;
+                    m_trackThumbBrush = nullptr;
+                    m_trackThumbBrushSrc = nullptr;
+                }
+            } else {
+                m_prevTrackThumbBmp = nullptr;
+                m_prevTrackThumbBrush = nullptr;
+                m_prevTrackThumbBrushSrc = nullptr;
+            }
+            m_popupSwapSpring.Reset(0.0);
+        } else {
+            m_popupPrev = {};
+            m_prevTrackThumbBmp = nullptr;
+            m_prevTrackThumbBrush = nullptr;
+            m_prevTrackThumbBrushSrc = nullptr;
+            m_popupSwapSpring.Reset(1.0);
+        }
+        m_popupCur = std::move(next);
+    }
+
+    enum class ResolvedMode {
+        Clock,
+        Media,
+        Weather,
+        System,
+        Battery,
+        Timer,
+        Transfer,
+        Privacy,
+        Minimal,
+    };
+
+    void ActivateForPopup() {
+        if (m_workArea.right <= m_workArea.left || m_workArea.bottom <= m_workArea.top) {
+            return;
+        }
+        EnsureWindow();
+        const bool wasVisible = m_visible && m_visSpring.value > 0.02;
+        m_wanted = true;
+        if (!m_visible && m_hwnd) m_visible = true;
+        if (!m_baseWanted) {
+            m_useStackAnchor = true;
+            m_behindHwnd = nullptr;
+            const auto [pw, ph] = ComputePopupDims(m_popupCur);
+            if (!wasVisible) {
+                m_popupSpring.Reset(1.0);
+                if (pw > 0.0f && ph > 0.0f) {
+                    m_wSpring.Reset(pw);
+                    m_hSpring.Reset(ph);
+                }
+                m_visSpring.Reset(0.0);
+                m_hoverScaleSpring.Reset(1.0);
+                m_pressSpring.Reset(1.0);
+                m_hoverGlowSpring.Reset(0.0);
+                m_edgeHideSpring.Reset(0.0);
+                const auto [tx, ty] = ComputeTargetStageOrigin();
+                m_stageXSpring.Reset((double)tx);
+                m_stageYSpring.Reset((double)ty);
+                m_springsInit = true;
+            }
+        } else {
+            m_useStackAnchor = false;
+            WakeFromEdgeHide(NowSeconds());
+        }
+    }
+
+    ResolvedMode ResolveMode() const {
+        EnsureDynamicPillItemsLoaded();
+        for (int i = 0; i < kDynamicPillItems; ++i) {
+            const int id = g_dpItemOrder[i];
+            if (!IsDynamicPillItemEnabled(id)) continue;
+            switch (id) {
+                case kDpItemPrivacy:
+                    if (m_feed.micActive || m_feed.camActive) return ResolvedMode::Privacy;
+                    break;
+                case kDpItemTimer:
+                    if (m_feed.timerActive && m_feed.timerRunning) return ResolvedMode::Timer;
+                    break;
+                case kDpItemTransfer:
+                    if (m_feed.transferActive) return ResolvedMode::Transfer;
+                    break;
+                case kDpItemMedia:
+                    if (m_feed.mediaPresent && m_feed.mediaPlaying) return ResolvedMode::Media;
+                    break;
+                case kDpItemClock:
+                    return ResolvedMode::Clock;
+                case kDpItemBattery:
+                    if (m_feed.batteryPct >= 0) return ResolvedMode::Battery;
+                    break;
+                case kDpItemWeather:
+                    if (m_feed.weatherValid) return ResolvedMode::Weather;
+                    break;
+                case kDpItemSystem:
+                    return ResolvedMode::System;
+                default:
+                    break;
+            }
+        }
+        return ResolvedMode::Minimal;
+    }
+
+    void ShowContextMenu(POINT pt) {
+        HMENU menu = CreatePopupMenu();
+        if (!menu) return;
+        const bool pinned = m_isPinned && m_isPinned();
+        const bool topOpen = m_isTopBarOpen && m_isTopBarOpen();
+        AppendMenuW(menu, MF_STRING, 1, Tr(L"Open Island", L"Abrir Island"));
+        AppendMenuW(menu, MF_STRING | (pinned ? MF_CHECKED : 0), 2,
+                    Tr(L"Pin Island open", L"Fixar Island aberta"));
+        AppendMenuW(menu, MF_STRING | (topOpen ? MF_CHECKED : 0), 3,
+                    Tr(L"Show Extend Island", L"Mostrar Extend Island"));
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, 4,
+                    Tr(L"Dynamic Island settings...", L"Configurações da Dynamic Island..."));
+        SetForegroundWindow(m_hwnd);
+        const UINT cmd = TrackPopupMenu(
+            menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+            pt.x, pt.y, 0, m_hwnd, nullptr);
+        DestroyMenu(menu);
+        if (cmd == 1 && m_onExpand) m_onExpand();
+        else if (cmd == 2 && m_onTogglePin) m_onTogglePin();
+        else if (cmd == 3 && m_onToggleTopBar) m_onToggleTopBar();
+        else if (cmd == 4 && m_onOpenSettings) m_onOpenSettings();
+    }
+
+    void EnsureWindow() {
+        if (m_hwnd) return;
+        m_hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            kDynamicPillClassName, L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr,
+            g_module, this);
+        if (m_hwnd) {
+            DisablePopupDwmChrome(m_hwnd);
+            if (!m_d2d) D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, m_d2d.put());
+            if (m_d2d) m_canvas.Create(m_d2d.get());
+            if (!m_dwrite) {
+                DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                    reinterpret_cast<IUnknown**>(m_dwrite.put()));
+            }
+        }
+    }
+
+    void EnsureFormats() {
+        if (!m_dwrite || m_fmtScale == m_scale) return;
+        m_fmtScale = m_scale;
+        auto mk = [&](PCWSTR fam, DWRITE_FONT_WEIGHT w, float sz,
+                      DWRITE_TEXT_ALIGNMENT al, bool ellipsis) {
+            winrt::com_ptr<IDWriteTextFormat> f;
+            if (SUCCEEDED(m_dwrite->CreateTextFormat(
+                    fam, nullptr, w, DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL, sz, L"", f.put()))) {
+                f->SetTextAlignment(al);
+                f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                f->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                if (ellipsis) {
+                    DWRITE_TRIMMING tr{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+                    winrt::com_ptr<IDWriteInlineObject> sign;
+                    m_dwrite->CreateEllipsisTrimmingSign(f.get(), sign.put());
+                    f->SetTrimming(&tr, sign.get());
+                } else {
+                    DWRITE_TRIMMING tr{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+                    f->SetTrimming(&tr, nullptr);
+                }
+            }
+            return f;
+        };
+        m_iconFmt = mk(IconFont(), DWRITE_FONT_WEIGHT_NORMAL, 14.0f * m_scale,
+                       DWRITE_TEXT_ALIGNMENT_CENTER, false);
+        m_smallIconFmt = mk(IconFont(), DWRITE_FONT_WEIGHT_NORMAL, 11.5f * m_scale,
+                            DWRITE_TEXT_ALIGNMENT_CENTER, false);
+        m_valFmt = mk(L"Segoe UI Variable Text", DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                      12.5f * m_scale, DWRITE_TEXT_ALIGNMENT_LEADING, true);
+        m_subFmt = mk(L"Segoe UI Variable Text", DWRITE_FONT_WEIGHT_NORMAL,
+                      11.0f * m_scale, DWRITE_TEXT_ALIGNMENT_LEADING, true);
+        m_trackFmt = mk(L"Segoe UI Variable Text", DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                        12.5f * m_scale, DWRITE_TEXT_ALIGNMENT_LEADING, false);
+        if (!m_tabular) {
+            if (SUCCEEDED(m_dwrite->CreateTypography(m_tabular.put())) && m_tabular) {
+                m_tabular->AddFontFeature({DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, 1});
+            }
+        }
+    }
+
+    float MeasureTextW(const std::wstring& txt, IDWriteTextFormat* fmt, float maxH) {
+        if (!m_dwrite || !fmt || txt.empty()) return 0.0f;
+        winrt::com_ptr<IDWriteTextLayout> tl;
+        if (FAILED(m_dwrite->CreateTextLayout(
+                txt.c_str(), (UINT32)txt.size(), fmt, 600.0f, maxH, tl.put())) || !tl) {
+            return std::round(60.0f * m_scale);
+        }
+        if (m_tabular) {
+            tl->SetTypography(m_tabular.get(), {0, (UINT32)txt.size()});
+        }
+        DWRITE_TEXT_METRICS tm{};
+        tl->GetMetrics(&tm);
+        return std::ceil(tm.widthIncludingTrailingWhitespace);
+    }
+
+    float EnsureTrackTitleW() {
+        EnsureFormats();
+        if (!m_trackFmt || m_trackTitle.empty()) return 0.0f;
+        if (m_cachedTrackTitle != m_trackTitle || m_cachedTrackScale != m_scale) {
+            m_cachedTrackTitle = m_trackTitle;
+            m_cachedTrackScale = m_scale;
+            m_cachedTrackW = MeasureTextW(m_trackTitle, m_trackFmt.get(), 44.0f * m_scale);
+        }
+        return m_cachedTrackW;
+    }
+
+    float ComputeTrackTargetWidth() {
+        const float s = m_scale;
+        const float h = std::round(36.0f * s);
+        const float tw = EnsureTrackTitleW();
+        if (tw <= 0.0f) return h;
+        return std::clamp(std::round(5.0f * s + 26.0f * s + 8.0f * s + tw + 12.0f * s),
+                          h, std::round(256.0f * s));
+    }
+
+    std::pair<float, float> ComputePopupDims(const PopupSnapshot& p) {
+        if (!p.hasContent()) return {0.0f, 0.0f};
+        const float s = m_scale;
+        if (p.cachedScale == s && p.cachedW > 0.0f && p.cachedH > 0.0f) {
+            return {p.cachedW, p.cachedH};
+        }
+        EnsureFormats();
+        float w = 0.0f, h = 0.0f;
+        switch (p.kind) {
+            case PopupKind::Volume:
+            case PopupKind::Brightness:
+                w = std::round(176.0f * s);
+                h = std::round(32.0f * s);
+                break;
+            case PopupKind::Alert: {
+                h = p.sub.empty() ? std::round(36.0f * s) : std::round(44.0f * s);
+                const float badgeSz = std::max(std::round(22.0f * s), h - std::round(12.0f * s));
+                const float tw = p.sub.empty()
+                                     ? MeasureTextW(p.title, m_valFmt.get(), h)
+                                     : std::max(MeasureTextW(p.title, m_subFmt.get(), h * 0.5f),
+                                                MeasureTextW(p.sub, m_valFmt.get(), h * 0.5f));
+                w = std::clamp(
+                    std::round(10.0f * s + badgeSz + 10.0f * s + tw + 14.0f * s),
+                    std::round(118.0f * s), std::round(286.0f * s));
+                break;
+            }
+            case PopupKind::TrackChange: {
+                h = std::round(36.0f * s);
+                const float tw = (p.title == m_trackTitle)
+                                     ? EnsureTrackTitleW()
+                                     : MeasureTextW(p.title, m_trackFmt.get(), 44.0f * s);
+                w = tw <= 0.0f
+                        ? h
+                        : std::clamp(std::round(5.0f * s + 26.0f * s + 8.0f * s + tw + 12.0f * s),
+                                     h, std::round(256.0f * s));
+                break;
+            }
+            default:
+                return {0.0f, 0.0f};
+        }
+        p.cachedW = w;
+        p.cachedH = h;
+        p.cachedScale = s;
+        return {w, h};
+    }
+
+    bool TrackTitleScrolls() {
+        const float s = m_scale;
+        const float avail = std::round(256.0f * s) - std::round((5 + 26 + 8 + 12) * s);
+        return EnsureTrackTitleW() > avail + 2.0f;
+    }
+
+    std::pair<float, float> ComputeTargetDims() {
+        EnsureFormats();
+        const float s = m_scale;
+        const ResolvedMode mode = ResolveMode();
+        const std::wstring mKey =
+            std::to_wstring((int)mode) + L"|" + std::to_wstring((int)std::lround(s * 100)) + L"|" +
+            std::to_wstring(m_feed.hasNotification ? 1 : 0) + L"|" +
+            std::to_wstring(m_feed.micActive ? 1 : 0) + L"|" +
+            std::to_wstring(m_feed.camActive ? 1 : 0) + L"|" +
+            (mode == ResolvedMode::Clock ? (m_feed.clockTime + L"|" + m_feed.clockDate)
+             : mode == ResolvedMode::Media ? (std::to_wstring(m_feed.mediaPlaying ? 1 : 0) + L"|" + m_feed.mediaTitle)
+             : mode == ResolvedMode::Timer ? m_feed.timerText
+             : mode == ResolvedMode::Transfer ? m_feed.transferText
+             : mode == ResolvedMode::Privacy ? m_feed.privacyApp
+             : mode == ResolvedMode::Weather ? m_feed.weatherTemp
+             : mode == ResolvedMode::System ? FormatSystemText()
+             : mode == ResolvedMode::Battery ? std::to_wstring(m_feed.batteryPct)
+                                             : std::wstring());
+        if (mKey == m_cachedDimsKey && m_cachedTargetW > 0.0f && m_cachedTargetH > 0.0f) {
+            return {m_cachedTargetW, m_cachedTargetH};
+        }
+        m_cachedDimsKey = mKey;
+        const float dotExtra = m_feed.hasNotification ? std::round(12.0f * s) : 0.0f;
+        const float privExtra =
+            (mode != ResolvedMode::Privacy && (m_feed.micActive || m_feed.camActive))
+                ? std::round(12.0f * s)
+                : 0.0f;
+        const float extra = dotExtra + privExtra;
+        auto finish = [&](float w, float h) -> std::pair<float, float> {
+            m_cachedTargetW = w;
+            m_cachedTargetH = h;
+            return {w, h};
+        };
+        const float pillH = std::round(34.0f * s);
+        switch (mode) {
+            case ResolvedMode::Minimal: {
+                const float minH = std::round(30.0f * s);
+                return finish(std::max(minH, std::round(44.0f * s) + extra), minH);
+            }
+            case ResolvedMode::Media: {
+                if (m_feed.mediaPresent && m_feed.mediaPlaying) {
+                    // Tight circular cover (26*s) + compact gap + 6-bar waveform (no wide center void!).
+                    return finish(std::max(pillH, std::round(76.0f * s) + extra), pillH);
+                }
+                if (!m_feed.mediaPresent || m_feed.mediaTitle.empty()) {
+                    // Exact circle diameter when audio is idle/empty (#5).
+                    return finish(pillH + extra, pillH);
+                }
+                const float tw = std::min(MeasureTextW(m_feed.mediaTitle, m_valFmt.get(), pillH),
+                                          std::round(96.0f * s));
+                return finish(std::clamp(std::round(4.0f * s + 26.0f * s + 7.0f * s) + tw + std::round(11.0f * s) + extra,
+                                         pillH, std::round(168.0f * s)),
+                              pillH);
+            }
+            case ResolvedMode::Timer: {
+                const std::wstring txt = m_feed.timerActive ? m_feed.timerText : L"00:00";
+                const float tw = MeasureTextW(txt, m_valFmt.get(), pillH);
+                return finish(std::clamp(std::round(34.0f * s) + tw + std::round(12.0f * s) + extra,
+                                         pillH, std::round(180.0f * s)),
+                              pillH);
+            }
+            case ResolvedMode::Transfer: {
+                const std::wstring txt = m_feed.transferText.empty() ? L"Transfer" : m_feed.transferText;
+                const float tw = std::min(MeasureTextW(txt, m_valFmt.get(), pillH),
+                                          std::round(96.0f * s));
+                return finish(std::clamp(std::round(34.0f * s) + tw + std::round(12.0f * s) + extra,
+                                         pillH, std::round(180.0f * s)),
+                              pillH);
+            }
+            case ResolvedMode::Privacy: {
+                const std::wstring txt =
+                    !m_feed.privacyApp.empty()
+                        ? m_feed.privacyApp
+                        : (m_feed.camActive ? L"Camera" : L"Microphone");
+                const float tw = std::min(MeasureTextW(txt, m_valFmt.get(), pillH),
+                                          std::round(104.0f * s));
+                return finish(std::clamp(std::round(30.0f * s) + tw + std::round(12.0f * s) + dotExtra,
+                                         pillH, std::round(186.0f * s)),
+                              pillH);
+            }
+            case ResolvedMode::Weather: {
+                const std::wstring txt = m_feed.weatherValid ? m_feed.weatherTemp : L"--°";
+                const float tw = MeasureTextW(txt, m_valFmt.get(), pillH);
+                return finish(std::clamp(std::round(36.0f * s) + tw + std::round(12.0f * s) + extra,
+                                         pillH, std::round(160.0f * s)),
+                              pillH);
+            }
+            case ResolvedMode::System: {
+                const std::wstring txt = FormatSystemText();
+                const float tw = MeasureTextW(txt, m_valFmt.get(), pillH);
+                return finish(std::clamp(std::round(30.0f * s) + tw + std::round(12.0f * s) + extra,
+                                         pillH, std::round(206.0f * s)),
+                              pillH);
+            }
+            case ResolvedMode::Battery: {
+                const std::wstring txt =
+                    m_feed.batteryPct >= 0 ? (std::to_wstring(m_feed.batteryPct) + L"%") : L"AC";
+                const float tw = MeasureTextW(txt, m_valFmt.get(), pillH);
+                return finish(std::clamp(std::round(36.0f * s) + tw + std::round(12.0f * s) + extra,
+                                         pillH, std::round(156.0f * s)),
+                              pillH);
+            }
+            case ResolvedMode::Clock:
+            default: {
+                const std::wstring timeTxt = m_feed.clockTime.empty() ? L"00:00" : m_feed.clockTime;
+                const float tw1 = MeasureTextW(timeTxt, m_valFmt.get(), pillH);
+                m_cachedClockTimeStr = timeTxt;
+                m_cachedClockTimeScale = s;
+                m_cachedClockTimeW = tw1;
+                const float tw2 = m_feed.clockDate.empty()
+                                      ? 0.0f
+                                      : (std::round(7.0f * s) +
+                                         MeasureTextW(m_feed.clockDate, m_subFmt.get(), pillH));
+                return finish(std::clamp(std::round(24.0f * s) + tw1 + tw2 + extra,
+                                         pillH, std::round(196.0f * s)),
+                              pillH);
+            }
+        }
+    }
+
+    std::wstring FormatSystemText() const {
+        const int cpu = m_feed.cpuPct >= 0 ? m_feed.cpuPct : 0;
+        const int ram = m_feed.ramPct >= 0 ? m_feed.ramPct : 0;
+        return L"CPU " + std::to_wstring(cpu) + L"%  RAM " + std::to_wstring(ram) + L"%";
+    }
+
+    ID2D1Bitmap* EnsureDecodedBitmap(ID2D1RenderTarget* target,
+                                     std::vector<BYTE>& bytes,
+                                     winrt::com_ptr<ID2D1Bitmap>& bmp,
+                                     D2D1_COLOR_F* outAccent = nullptr,
+                                     bool* outHasAccent = nullptr) {
+        if (bmp || bytes.empty()) return bmp.get();
+        Microsoft::WRL::ComPtr<IWICImagingFactory> wic;
+        if (FAILED(MergedBridge::GetSharedWicFactory(wic.GetAddressOf())) || !wic) return nullptr;
+        Microsoft::WRL::ComPtr<IWICStream> stream;
+        if (FAILED(wic->CreateStream(stream.GetAddressOf())) ||
+            FAILED(stream->InitializeFromMemory(bytes.data(), (DWORD)bytes.size()))) return nullptr;
+        Microsoft::WRL::ComPtr<IWICBitmapDecoder> dec;
+        if (FAILED(wic->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnLoad, dec.GetAddressOf()))) return nullptr;
+        Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frame;
+        if (FAILED(dec->GetFrame(0, frame.GetAddressOf()))) return nullptr;
+        if (outAccent && outHasAccent) {
+            Microsoft::WRL::ComPtr<IWICFormatConverter> conv;
+            if (SUCCEEDED(wic->CreateFormatConverter(conv.GetAddressOf())) &&
+                SUCCEEDED(conv->Initialize(frame.Get(), GUID_WICPixelFormat32bppPBGRA,
+                                           WICBitmapDitherTypeNone, nullptr, 0.0,
+                                           WICBitmapPaletteTypeCustom))) {
+                UINT w = 0, h = 0;
+                if (SUCCEEDED(conv->GetSize(&w, &h)) && w > 0 && h > 0 && w <= 2048 && h <= 2048) {
+                    Microsoft::WRL::ComPtr<IWICBitmapScaler> scaler;
+                    if (SUCCEEDED(wic->CreateBitmapScaler(scaler.GetAddressOf())) &&
+                        SUCCEEDED(scaler->Initialize(conv.Get(), 16, 16, WICBitmapInterpolationModeFant))) {
+                        BYTE px[16 * 16 * 4]{};
+                        if (SUCCEEDED(scaler->CopyPixels(nullptr, 16 * 4, sizeof(px), px))) {
+                            double rSum = 0, gSum = 0, bSum = 0, wSum = 0;
+                            for (int i = 0; i < 16 * 16; ++i) {
+                                const float b = px[i * 4 + 0] / 255.0f;
+                                const float g = px[i * 4 + 1] / 255.0f;
+                                const float r = px[i * 4 + 2] / 255.0f;
+                                const float mx = std::max({r, g, b});
+                                const float mn = std::min({r, g, b});
+                                const float sat = mx > 0.01f ? (mx - mn) / mx : 0.0f;
+                                const float lum = 0.299f * r + 0.587f * g + 0.114f * b;
+                                if (lum < 0.08f || lum > 0.94f) continue;
+                                const double wt = 0.15 + sat * sat * 3.0;
+                                rSum += r * wt; gSum += g * wt; bSum += b * wt; wSum += wt;
+                            }
+                            if (wSum > 0.01) {
+                                float r = (float)(rSum / wSum);
+                                float g = (float)(gSum / wSum);
+                                float b = (float)(bSum / wSum);
+                                const float mx = std::max({r, g, b, 0.001f});
+                                const float targetMax = g_theme.light ? 0.68f : 0.98f;
+                                const float boost = targetMax / mx;
+                                r = std::clamp(r * boost, 0.18f, 1.0f);
+                                g = std::clamp(g * boost, 0.18f, 1.0f);
+                                b = std::clamp(b * boost, 0.18f, 1.0f);
+                                *outAccent = D2D1::ColorF(r, g, b, 1.0f);
+                                *outHasAccent = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (CreateCappedD2DBitmapFromWicFrame(wic.Get(), frame.Get(), target, 96, bmp.put())) {
+            bytes.clear();
+            bytes.shrink_to_fit();
+        }
+        return bmp.get();
+    }
+
+    void DrawProgressRing(ID2D1RenderTarget* target,
+                          ID2D1SolidColorBrush* brush,
+                          D2D1_POINT_2F center,
+                          float radius,
+                          float progress,
+                          D2D1_COLOR_F color,
+                          float stroke) {
+        brush->SetColor(D2D1::ColorF(color.r, color.g, color.b, 0.24f));
+        target->DrawEllipse({center, radius, radius}, brush, stroke);
+        const float p = std::clamp(progress, 0.0f, 1.0f);
+        if (p <= 0.01f) return;
+        if (p >= 0.995f) {
+            brush->SetColor(color);
+            target->DrawEllipse({center, radius, radius}, brush, stroke);
+            return;
+        }
+        // Lightweight multi-segment arc (16 steps) with zero PathGeometry allocation.
+        brush->SetColor(color);
+        constexpr int kSteps = 16;
+        const int segs = std::max(2, (int)std::ceil(kSteps * p));
+        const float startA = -1.5707963f;
+        const float sweep = 6.2831853f * p;
+        D2D1_POINT_2F prev{center.x + std::cos(startA) * radius,
+                           center.y + std::sin(startA) * radius};
+        for (int i = 1; i <= segs; ++i) {
+            const float a = startA + sweep * ((float)i / segs);
+            const D2D1_POINT_2F next{center.x + std::cos(a) * radius,
+                                     center.y + std::sin(a) * radius};
+            target->DrawLine(prev, next, brush, stroke);
+            prev = next;
+        }
+    }
+
+    void DrawDynamicContent(ID2D1RenderTarget* target,
+                            ID2D1SolidColorBrush* brush,
+                            const D2D1_RECT_F& pill,
+                            double now,
+                            ResolvedMode mode) {
+        const float s = m_scale;
+        const float cy = (pill.top + pill.bottom) * 0.5f;
+        const float padX = std::round(9.0f * s);
+
+        float rightLimit = pill.right - padX;
+        // Trailing unread notification dot (iOS badge grammar + gentle pulse halo).
+        if (m_feed.hasNotification) {
+            const float dotR = std::round(3.0f * s);
+            const D2D1_POINT_2F dc{rightLimit - dotR, cy};
+            const float pulse = 0.5f + 0.5f * (float)std::sin(now * 3.0);
+            const float haloR = dotR + (1.4f + 2.0f * pulse) * s;
+            brush->SetColor(D2D1::ColorF(1.0f, 0.27f, 0.23f, 0.30f * (1.0f - 0.55f * pulse)));
+            target->FillEllipse({dc, haloR, haloR}, brush);
+            brush->SetColor(D2D1::ColorF(1.0f, 0.27f, 0.23f, 0.98f));
+            target->FillEllipse({dc, dotR, dotR}, brush);
+            rightLimit -= dotR * 2.0f + std::round(6.0f * s);
+        }
+        // Secondary privacy dot overlay when another mode is primary.
+        if (mode != ResolvedMode::Privacy && (m_feed.micActive || m_feed.camActive)) {
+            const float pulse = 0.70f + 0.30f * (float)std::sin(now * 4.5);
+            const float dotR = std::round(2.9f * s);
+            const D2D1_POINT_2F dc{rightLimit - dotR, cy};
+            const D2D1_COLOR_F pCol = m_feed.camActive
+                                          ? D2D1::ColorF(0.19f, 0.82f, 0.35f, pulse)
+                                          : D2D1::ColorF(1.0f, 0.62f, 0.04f, pulse);
+            brush->SetColor(pCol);
+            target->FillEllipse({dc, dotR, dotR}, brush);
+            rightLimit -= dotR * 2.0f + std::round(6.0f * s);
+        }
+
+        if (mode == ResolvedMode::Minimal) {
+            // Sleek iOS camera lens ring subtly centered-right inside dark pill.
+            const float lensR = std::round(4.5f * s);
+            const D2D1_POINT_2F lc{std::min(rightLimit - lensR, pill.right - std::round(18.0f * s)), cy};
+            brush->SetColor(D2D1::ColorF(0.16f, 0.22f, 0.38f, 0.60f));
+            target->FillEllipse({lc, lensR, lensR}, brush);
+            brush->SetColor(D2D1::ColorF(0.35f, 0.50f, 0.88f, 0.45f));
+            target->FillEllipse({{lc.x - 1.0f * s, lc.y - 1.0f * s}, lensR * 0.38f, lensR * 0.38f}, brush);
+            return;
+        }
+
+        if (mode == ResolvedMode::Media) {
+            // Circular cover art matching TrackChange popup (#6) & compact circle-diameter min width (#5).
+            const float artD = std::round(26.0f * s);
+            const bool circleOnly =
+                (!m_feed.mediaPresent || (!m_feed.mediaPlaying && m_feed.mediaTitle.empty())) &&
+                !m_feed.hasNotification && !(m_feed.micActive || m_feed.camActive);
+            const float artLeft = circleOnly ? ((pill.left + pill.right - artD) * 0.5f)
+                                             : (pill.left + std::round(4.0f * s));
+            const D2D1_RECT_F artR{artLeft, cy - artD * 0.5f, artLeft + artD, cy + artD * 0.5f};
+            const float artRad = artD * 0.5f;
+            if (ID2D1Bitmap* bmp = EnsureDecodedBitmap(target, m_mediaArtBytes, m_mediaArtBmp,
+                                                       &m_mediaArtAccent, &m_hasMediaArtAccent)) {
+                DrawCoverWithBitmapBrush(target, bmp, m_mediaArtBrush, m_mediaArtBrushSrc,
+                                         artR, artRad, 0.0f, 1.0f);
+            } else {
+                const WCHAR note = kGlyphMusic;
+                brush->SetColor(I1SurfaceRaisedStrong());
+                target->FillEllipse({{(artR.left + artR.right) * 0.5f, cy}, artRad, artRad}, brush);
+                brush->SetColor(Accent(0.95f));
+                if (m_smallIconFmt) DrawGlyph(target, &note, 1, m_smallIconFmt.get(), artR, brush);
+            }
+            if (circleOnly) return;
+            if (m_feed.mediaPresent && m_waveEnvSpring.value > 0.02) {
+                // Tight 6-bar animated audio waveform tinted to the track's extracted cover color.
+                constexpr int kBars = 6;
+                const float env = (float)std::clamp(m_waveEnvSpring.value, 0.0, 1.0);
+                const float barW = std::max(2.0f, std::round(2.3f * s));
+                const float barGap = std::max(1.5f, std::round(2.0f * s));
+                const float totalW = kBars * barW + (kBars - 1) * barGap;
+                const float startX = std::min(artR.right + std::round(8.0f * s), rightLimit - totalW);
+                const float maxH = std::round(13.5f * s);
+                const D2D1_COLOR_F specCol =
+                    m_hasMediaArtAccent
+                        ? D2D1::ColorF(m_mediaArtAccent.r, m_mediaArtAccent.g,
+                                       m_mediaArtAccent.b, 0.96f)
+                        : Accent(0.95f);
+                brush->SetColor(specCol);
+                static constexpr float kFreqs[kBars] = {5.2f, 7.1f, 6.0f, 8.3f, 5.7f, 6.6f};
+                static constexpr float kPhases[kBars] = {0.0f, 1.2f, 2.5f, 0.7f, 3.3f, 1.9f};
+                static constexpr float kWeights[kBars] = {0.65f, 0.95f, 1.0f, 0.90f, 0.78f, 0.58f};
+                for (int i = 0; i < kBars; ++i) {
+                    const float wave = 0.25f + 0.75f * (0.5f + 0.5f * std::sin((float)now * kFreqs[i] + kPhases[i]));
+                    const float bh = std::max(barW, barW + (maxH * wave * kWeights[i] - barW) * env);
+                    const float bx = startX + i * (barW + barGap);
+                    const D2D1_RECT_F br{bx, cy - bh * 0.5f, bx + barW, cy + bh * 0.5f};
+                    target->FillRoundedRectangle({br, barW * 0.5f, barW * 0.5f}, brush);
+                }
+            } else if (m_valFmt && !m_feed.mediaTitle.empty() && rightLimit > artR.right + std::round(12.0f * s)) {
+                brush->SetColor(Fg(0.88f));
+                target->DrawText(m_feed.mediaTitle.c_str(), (UINT32)m_feed.mediaTitle.size(), m_valFmt.get(),
+                                 {artR.right + std::round(7.0f * s), pill.top, rightLimit, pill.bottom},
+                                 brush);
+            }
+            return;
+        }
+
+        if (mode == ResolvedMode::Timer) {
+            const D2D1_COLOR_F amber = D2D1::ColorF(1.0f, 0.62f, 0.04f, 0.98f);
+            const float ringR = std::round(8.5f * s);
+            const D2D1_POINT_2F rc{pill.left + padX + ringR, cy};
+            DrawProgressRing(target, brush, rc, ringR,
+                             m_feed.timerActive ? m_feed.timerProgress : 0.0f,
+                             amber, std::max(1.8f, 2.2f * s));
+            const std::wstring txt = m_feed.timerActive ? m_feed.timerText : L"00:00";
+            if (m_valFmt) {
+                brush->SetColor(amber);
+                target->DrawText(txt.c_str(), (UINT32)txt.size(), m_valFmt.get(),
+                                 {rc.x + ringR + std::round(10.0f * s), pill.top, rightLimit, pill.bottom},
+                                 brush);
+            }
+            return;
+        }
+
+        if (mode == ResolvedMode::Transfer) {
+            const D2D1_COLOR_F blue = D2D1::ColorF(0.04f, 0.52f, 1.0f, 0.98f);
+            const float ringR = std::round(8.5f * s);
+            const D2D1_POINT_2F rc{pill.left + padX + ringR, cy};
+            const float prog = m_feed.transferProgress >= 0.0f
+                                   ? m_feed.transferProgress
+                                   : (float)std::fmod(now * 0.45, 1.0);
+            DrawProgressRing(target, brush, rc, ringR, prog, blue, std::max(1.8f, 2.2f * s));
+            const std::wstring txt = m_feed.transferText.empty() ? L"Transfer" : m_feed.transferText;
+            if (m_valFmt) {
+                brush->SetColor(Fg(0.95f));
+                target->DrawText(txt.c_str(), (UINT32)txt.size(), m_valFmt.get(),
+                                 {rc.x + ringR + std::round(10.0f * s), pill.top, rightLimit, pill.bottom},
+                                 brush);
+            }
+            return;
+        }
+
+        if (mode == ResolvedMode::Privacy) {
+            const float pulse = 0.65f + 0.35f * (float)std::sin(now * 4.5);
+            const D2D1_COLOR_F col = m_feed.camActive
+                                         ? D2D1::ColorF(0.19f, 0.82f, 0.35f, pulse)
+                                         : D2D1::ColorF(1.0f, 0.62f, 0.04f, pulse);
+            const float dotR = std::round(4.8f * s);
+            const D2D1_POINT_2F dc{pill.left + padX + dotR + std::round(2.0f * s), cy};
+            brush->SetColor(D2D1::ColorF(col.r, col.g, col.b, 0.25f * pulse));
+            target->FillEllipse({dc, dotR * 1.75f, dotR * 1.75f}, brush);
+            brush->SetColor(col);
+            target->FillEllipse({dc, dotR, dotR}, brush);
+            const std::wstring txt =
+                !m_feed.privacyApp.empty()
+                    ? m_feed.privacyApp
+                    : (m_feed.camActive ? L"Camera" : L"Microphone");
+            if (m_valFmt) {
+                brush->SetColor(Fg(0.94f));
+                target->DrawText(txt.c_str(), (UINT32)txt.size(), m_valFmt.get(),
+                                 {dc.x + dotR + std::round(9.0f * s), pill.top, rightLimit, pill.bottom},
+                                 brush);
+            }
+            return;
+        }
+
+        if (mode == ResolvedMode::Weather) {
+            const D2D1_RECT_F icoR{pill.left + padX, cy - std::round(10.0f * s),
+                                   pill.left + padX + std::round(20.0f * s), cy + std::round(10.0f * s)};
+            if (!m_feed.weatherGlyph.empty() && m_valFmt) {
+                brush->SetColor(Fg(0.98f));
+                target->DrawText(m_feed.weatherGlyph.c_str(), (UINT32)m_feed.weatherGlyph.size(),
+                                 m_valFmt.get(), icoR, brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+            } else if (m_iconFmt) {
+                const WCHAR sun = 0xE706;
+                brush->SetColor(D2D1::ColorF(1.0f, 0.84f, 0.04f, 0.96f));
+                DrawGlyph(target, &sun, 1, m_iconFmt.get(), icoR, brush);
+            }
+            const std::wstring txt = m_feed.weatherValid ? m_feed.weatherTemp : L"--°";
+            if (m_valFmt) {
+                brush->SetColor(Fg(0.95f));
+                target->DrawText(txt.c_str(), (UINT32)txt.size(), m_valFmt.get(),
+                                 {icoR.right + std::round(6.0f * s), pill.top, rightLimit, pill.bottom},
+                                 brush);
+            }
+            return;
+        }
+
+        if (mode == ResolvedMode::System) {
+            const D2D1_RECT_F icoR{pill.left + padX, cy - std::round(9.0f * s),
+                                   pill.left + padX + std::round(16.0f * s), cy + std::round(9.0f * s)};
+            const WCHAR chip = 0xE950;
+            brush->SetColor(Accent(0.95f));
+            if (m_smallIconFmt) DrawGlyph(target, &chip, 1, m_smallIconFmt.get(), icoR, brush);
+            const std::wstring txt = FormatSystemText();
+            if (m_valFmt) {
+                brush->SetColor(Fg(0.94f));
+                target->DrawText(txt.c_str(), (UINT32)txt.size(), m_valFmt.get(),
+                                 {icoR.right + std::round(6.0f * s), pill.top, rightLimit, pill.bottom},
+                                 brush);
+            }
+            return;
+        }
+
+        if (mode == ResolvedMode::Battery) {
+            const bool chg = m_feed.batteryCharging;
+            const int pct = m_feed.batteryPct;
+            const float pulse = chg ? (0.78f + 0.22f * (float)(0.5 + 0.5 * std::sin(now * 3.2))) : 1.0f;
+            const D2D1_COLOR_F bCol =
+                chg ? (pct >= 0 && pct <= 20 ? D2D1::ColorF(1.0f, 0.62f, 0.04f, pulse)
+                                             : D2D1::ColorF(0.19f, 0.82f, 0.35f, pulse))
+                    : (pct >= 0 && pct <= 20 ? D2D1::ColorF(1.0f, 0.27f, 0.23f, 0.98f)
+                                             : Fg(0.94f));
+            const D2D1_RECT_F icoR{pill.left + padX, cy - std::round(9.0f * s),
+                                   pill.left + padX + std::round(18.0f * s), cy + std::round(9.0f * s)};
+            if (chg) {
+                const D2D1_POINT_2F gc{(icoR.left + icoR.right) * 0.5f, cy};
+                const float gr = std::round(10.0f * s);
+                brush->SetColor(D2D1::ColorF(bCol.r, bCol.g, bCol.b, 0.18f * pulse));
+                target->FillEllipse({gc, gr, gr}, brush);
+            }
+            const WCHAR batGlyph = chg ? 0xE83E : 0xE83F;
+            brush->SetColor(bCol);
+            if (m_iconFmt) DrawGlyph(target, &batGlyph, 1, m_iconFmt.get(), icoR, brush);
+            const std::wstring txt = pct >= 0 ? (std::to_wstring(pct) + L"%") : L"AC";
+            if (m_valFmt) {
+                brush->SetColor(bCol);
+                target->DrawText(txt.c_str(), (UINT32)txt.size(), m_valFmt.get(),
+                                 {icoR.right + std::round(6.0f * s), pill.top, rightLimit, pill.bottom},
+                                 brush);
+            }
+            return;
+        }
+
+        // Default: Clock & Date (tabular figures, clean text without clock icon).
+        const std::wstring timeTxt = m_feed.clockTime.empty() ? L"00:00" : m_feed.clockTime;
+        float textX = pill.left + std::round(12.0f * s);
+        if (m_valFmt) {
+            if (m_cachedClockTimeStr != timeTxt || m_cachedClockTimeScale != s) {
+                m_cachedClockTimeStr = timeTxt;
+                m_cachedClockTimeScale = s;
+                m_cachedClockTimeW = MeasureTextW(timeTxt, m_valFmt.get(), pill.bottom - pill.top);
+            }
+            const float tw = m_cachedClockTimeW;
+            brush->SetColor(Fg(0.96f));
+            target->DrawText(timeTxt.c_str(), (UINT32)timeTxt.size(), m_valFmt.get(),
+                             {textX, pill.top, std::min(rightLimit, textX + tw + 4.0f), pill.bottom},
+                             brush);
+            textX += tw + std::round(7.0f * s);
+        }
+        if (!m_feed.clockDate.empty() && m_subFmt && textX < rightLimit - std::round(12.0f * s)) {
+            brush->SetColor(Fg(0.58f));
+            target->DrawText(m_feed.clockDate.c_str(), (UINT32)m_feed.clockDate.size(),
+                             m_subFmt.get(), {textX, pill.top, rightLimit, pill.bottom}, brush);
+        }
+    }
+
+    void DrawTrackChangeContent(ID2D1RenderTarget* target,
+                                ID2D1SolidColorBrush* brush,
+                                const D2D1_RECT_F& pill,
+                                double now,
+                                const PopupSnapshot& p,
+                                bool isPrev) {
+        const float s = m_scale;
+        const float artD = std::round(26.0f * s);
+        const std::wstring& title = isPrev ? p.title : m_trackTitle;
+        const float artX = title.empty()
+                               ? (pill.left + pill.right - artD) * 0.5f
+                               : pill.left + std::round(5.0f * s);
+        const D2D1_RECT_F artR{artX, (pill.top + pill.bottom - artD) * 0.5f,
+                               artX + artD, (pill.top + pill.bottom + artD) * 0.5f};
+        const D2D1_POINT_2F ac{(artR.left + artR.right) * 0.5f,
+                               (artR.top + artR.bottom) * 0.5f};
+        if (!isPrev && m_trackArtLoading) {
+            brush->SetColor(I1SurfaceRaisedStrong());
+            target->FillEllipse({ac, artD * 0.5f, artD * 0.5f}, brush);
+            const float angle = (float)std::fmod(now * 340.0, 360.0);
+            D2D1_MATRIX_3X2_F prev;
+            target->GetTransform(&prev);
+            target->SetTransform(D2D1::Matrix3x2F::Rotation(angle, ac) * prev);
+            brush->SetColor(Accent(0.95f));
+            target->DrawEllipse({ac, artD * 0.36f, artD * 0.36f}, brush,
+                                std::max(1.5f, 2.0f * s));
+            target->SetTransform(prev);
+        } else {
+            ID2D1Bitmap* bmp =
+                isPrev ? m_prevTrackThumbBmp.get()
+                       : EnsureDecodedBitmap(target, m_trackThumbBytes, m_trackThumbBmp,
+                                             &m_trackArtAccent, &m_hasTrackArtAccent);
+            if (bmp) {
+                const float rev = (!isPrev && m_trackArtRevealAt > 0.0)
+                                      ? (float)std::clamp((now - m_trackArtRevealAt) / 0.24, 0.0, 1.0)
+                                      : 1.0f;
+                const float sc = 0.88f + 0.12f * rev;
+                const float rScaled = (artD * 0.5f) * sc;
+                const D2D1_RECT_F dst{ac.x - rScaled, ac.y - rScaled,
+                                      ac.x + rScaled, ac.y + rScaled};
+                if (isPrev) {
+                    DrawCoverWithBitmapBrush(target, bmp, m_prevTrackThumbBrush,
+                                             m_prevTrackThumbBrushSrc, dst, rScaled, 0.0f, 1.0f);
+                } else {
+                    DrawCoverWithBitmapBrush(target, bmp, m_trackThumbBrush,
+                                             m_trackThumbBrushSrc, dst, rScaled, 0.0f, rev);
+                }
+            } else {
+                const WCHAR note = kGlyphMusic;
+                brush->SetColor(I1SurfaceRaisedStrong());
+                target->FillEllipse({ac, artD * 0.5f, artD * 0.5f}, brush);
+                brush->SetColor(Accent(0.92f));
+                if (m_iconFmt) DrawGlyph(target, &note, 1, m_iconFmt.get(), artR, brush);
+            }
+        }
+
+        if (!title.empty() && m_trackFmt) {
+            const D2D1_RECT_F textR{artR.right + std::round(8.0f * s), pill.top,
+                                    pill.right - std::round(12.0f * s), pill.bottom};
+            if (textR.right > textR.left + 4.0f) {
+                brush->SetColor(Fg(0.96f));
+                target->PushAxisAlignedClip(textR, D2D1_ANTIALIAS_MODE_ALIASED);
+                float scrollX = 0.0f;
+                float cycleDist = 0.0f;
+                bool scrolling = false;
+                if (!isPrev) {
+                    const float tw = EnsureTrackTitleW();
+                    const float avail = textR.right - textR.left;
+                    if (tw > avail + 2.0f) {
+                        scrolling = true;
+                        cycleDist = tw + std::round(32.0f * s);
+                        scrollX = MarqueeLoopShift(now - m_trackMarqueeStart, cycleDist, s, 28.0f);
+                    }
+                }
+                target->DrawText(title.c_str(), (UINT32)title.size(),
+                                 m_trackFmt.get(),
+                                 {textR.left - scrollX, textR.top, textR.right + 800.0f, textR.bottom},
+                                 brush,
+                                 D2D1_DRAW_TEXT_OPTIONS_NO_SNAP |
+                                     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                if (scrolling && textR.left - scrollX + cycleDist < textR.right) {
+                    target->DrawText(title.c_str(), (UINT32)title.size(),
+                                     m_trackFmt.get(),
+                                     {textR.left - scrollX + cycleDist, textR.top,
+                                      textR.right + cycleDist + 800.0f, textR.bottom},
+                                     brush,
+                                     D2D1_DRAW_TEXT_OPTIONS_NO_SNAP |
+                                         D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                }
+                target->PopAxisAlignedClip();
+            }
+        }
+    }
+
+    void DrawPopupContent(ID2D1RenderTarget* target,
+                          ID2D1SolidColorBrush* brush,
+                          const D2D1_RECT_F& pill,
+                          double now,
+                          const PopupSnapshot& p,
+                          bool isPrev) {
+        const float s = m_scale;
+        const float cy = (pill.top + pill.bottom) * 0.5f;
+        if (p.kind == PopupKind::TrackChange) {
+            DrawTrackChangeContent(target, brush, pill, now, p, isPrev);
+            return;
+        }
+        if (p.kind == PopupKind::Volume || p.kind == PopupKind::Brightness) {
+            const bool isBright = (p.kind == PopupKind::Brightness);
+            const float padX = std::round(11.0f * s);
+            const float icoSz = std::round(15.0f * s);
+            const D2D1_RECT_F icoR{pill.left + padX, cy - icoSz * 0.5f,
+                                   pill.left + padX + icoSz, cy + icoSz * 0.5f};
+            const D2D1_COLOR_F accentCol =
+                p.muted    ? D2D1::ColorF(1.0f, 0.30f, 0.28f, 0.96f)
+                : isBright ? D2D1::ColorF(1.0f, 0.84f, 0.04f, 0.96f)
+                           : Accent(0.96f);
+            brush->SetColor(accentCol);
+            if (m_smallIconFmt) {
+                DrawGlyph(target, &p.glyph, 1, m_smallIconFmt.get(), icoR, brush);
+            }
+
+            const std::wstring pctStr =
+                p.muted ? L"0%" : (std::to_wstring(std::clamp(p.level, 0, 100)) + L"%");
+            const float pctW = std::round(28.0f * s);
+            const float tx = icoR.right + std::round(7.0f * s);
+            const float trRight = std::max(tx + std::round(16.0f * s),
+                                           pill.right - padX - pctW - std::round(6.0f * s));
+            const float trackH = std::max(3.5f, std::round(4.5f * s));
+            const D2D1_RECT_F track{tx, cy - trackH * 0.5f, trRight, cy + trackH * 0.5f};
+            const float tr = (track.bottom - track.top) * 0.5f;
+            const float fillAmt = (float)std::clamp(isPrev ? p.barShown : m_barSpring.value, 0.0, 1.0);
+            if (p.muted) {
+                brush->SetColor(I1SurfaceRaisedStrong());
+                target->FillRoundedRectangle({track, tr, tr}, brush);
+                const float fw = (track.right - track.left) *
+                                 (float)std::clamp(p.level / 100.0, 0.0, 1.0);
+                if (fw > 0.5f) {
+                    brush->SetColor(Fg(0.32f));
+                    target->FillRoundedRectangle(
+                        {{track.left, track.top, track.left + fw, track.bottom}, tr, tr},
+                        brush);
+                }
+            } else if (isBright) {
+                brush->SetColor(I1SurfaceRaisedStrong());
+                target->FillRoundedRectangle({track, tr, tr}, brush);
+                const float fw = (track.right - track.left) * fillAmt;
+                if (fw > 0.5f) {
+                    brush->SetColor(D2D1::ColorF(1.0f, 0.84f, 0.04f, 0.95f));
+                    target->FillRoundedRectangle(
+                        {{track.left, track.top, track.left + fw, track.bottom}, tr, tr},
+                        brush);
+                }
+            } else {
+                DrawI1AccentTrack(target, brush, track, fillAmt, tr, 1.0f, &m_canvas);
+            }
+
+            if (m_subFmt) {
+                const D2D1_RECT_F pctR{trRight + std::round(5.0f * s), pill.top,
+                                       pill.right - std::round(9.0f * s), pill.bottom};
+                brush->SetColor(p.muted ? D2D1::ColorF(1.0f, 0.36f, 0.32f, 0.95f) : Fg(0.84f));
+                target->DrawText(pctStr.c_str(), (UINT32)pctStr.size(), m_subFmt.get(),
+                                 pctR, brush);
+            }
+            return;
+        }
+        if (p.kind == PopupKind::Alert) {
+            const float h = pill.bottom - pill.top;
+            const float badgeSz = std::max(std::round(22.0f * s), h - std::round(12.0f * s));
+            const float br = badgeSz * 0.35f;
+            const D2D1_RECT_F badge{pill.left + std::round(10.0f * s), cy - badgeSz * 0.5f,
+                                    pill.left + std::round(10.0f * s) + badgeSz, cy + badgeSz * 0.5f};
+            const D2D1_COLOR_F col = PopupRgbColor(p.color, 1.0f);
+            brush->SetColor(I1SurfaceRaisedStrong());
+            target->FillRoundedRectangle({badge, br, br}, brush);
+            if (auto* bvl = m_canvas.BevelStrokeGradient(badge, g_theme.light, 0.72f)) {
+                DrawInsetEdge(target, badge, std::max(0.0f, br - 0.5f), bvl, 0.85f, 0.5f);
+            }
+            brush->SetColor(col);
+            if (m_iconFmt) DrawGlyph(target, &p.glyph, 1, m_iconFmt.get(), badge, brush);
+            const float ledR = std::round(2.1f * s);
+            brush->SetColor(col);
+            target->FillEllipse({{badge.right - std::round(4.0f * s), badge.top + std::round(4.0f * s)},
+                                 ledR, ledR},
+                                brush);
+
+            const float tL = badge.right + std::round(10.0f * s);
+            const float tR = pill.right - std::round(12.0f * s);
+            if (tR > tL + 4.0f) {
+                if (p.sub.empty()) {
+                    brush->SetColor(Fg(0.96f));
+                    if (m_valFmt) {
+                        target->DrawText(p.title.c_str(), (UINT32)p.title.size(),
+                                         m_valFmt.get(), {tL, pill.top, tR, pill.bottom}, brush);
+                    }
+                } else {
+                    if (m_subFmt) {
+                        brush->SetColor(Fg(0.56f));
+                        target->DrawText(p.title.c_str(), (UINT32)p.title.size(),
+                                         m_subFmt.get(),
+                                         {tL, cy - std::round(15.0f * s), tR, cy - std::round(0.5f * s)},
+                                         brush);
+                    }
+                    if (m_valFmt) {
+                        brush->SetColor(Fg(0.95f));
+                        target->DrawText(p.sub.c_str(), (UINT32)p.sub.size(),
+                                         m_valFmt.get(),
+                                         {tL, cy - std::round(0.5f * s), tR, cy + std::round(15.0f * s)},
+                                         brush);
+                    }
+                }
+            }
+        }
+    }
+
+    std::pair<LONG, LONG> ComputeRestStageOrigin() const {
+        const float s = m_scale;
+        const float pad = std::round(16.0f * s);
+        const SIZE stageSz{(LONG)std::ceil(340.0f * s + pad * 2.0f),
+                           (LONG)std::ceil(56.0f * s + pad * 2.0f)};
+        const int pos = std::clamp(g_settings.islandCollapsedPillPos, 0, 5);
+        const bool atBottom = (pos >= 3);
+        const bool atLeft = (pos == 1 || pos == 4);
+        const bool atRight = (pos == 2 || pos == 5);
+        const int marginPx = std::clamp(g_settings.islandDynamicPillMargin,
+                                        kDynamicPillMarginMin, kDynamicPillMarginMax);
+        const LONG edgeMarginY = (LONG)std::round((float)marginPx * m_baseScale);
+        const LONG edgeMarginX = (LONG)std::round((float)std::max(10, marginPx + 6) * m_baseScale);
+        LONG stageX = (m_workArea.left + m_workArea.right - stageSz.cx) / 2;
+        if (atLeft) stageX = m_workArea.left + edgeMarginX - (LONG)pad;
+        else if (atRight) stageX = m_workArea.right - edgeMarginX - stageSz.cx + (LONG)pad;
+        LONG stageY = atBottom
+                          ? (m_workArea.bottom - edgeMarginY - stageSz.cy + (LONG)pad)
+                          : (m_workArea.top + edgeMarginY - (LONG)pad);
+        return {stageX, stageY};
+    }
+
+    std::pair<LONG, LONG> ComputeTargetStageOrigin() const {
+        const float s = m_scale;
+        const float pad = std::round(16.0f * s);
+        const SIZE stageSz{(LONG)std::ceil(340.0f * s + pad * 2.0f),
+                           (LONG)std::ceil(56.0f * s + pad * 2.0f)};
+        if (m_useStackAnchor) {
+            LONG cx = m_stackAnchor.x;
+            if (m_workArea.right > m_workArea.left) {
+                const LONG halfGuard = (LONG)std::round(130.0f * s);
+                if (m_workArea.right - m_workArea.left > halfGuard * 2) {
+                    cx = std::clamp(cx, m_workArea.left + halfGuard,
+                                    m_workArea.right - halfGuard);
+                } else {
+                    cx = (m_workArea.left + m_workArea.right) / 2;
+                }
+            }
+            const LONG stageX = cx - stageSz.cx / 2;
+            LONG stageY = m_stackUp
+                              ? (m_stackAnchor.y - stageSz.cy + (LONG)pad)
+                              : (m_stackAnchor.y - (LONG)pad);
+            if (m_workArea.bottom > m_workArea.top) {
+                const LONG minY = m_workArea.top + (LONG)std::round(4.0f * m_baseScale) - (LONG)pad;
+                const LONG maxY = m_workArea.bottom - (LONG)std::round(4.0f * m_baseScale) -
+                                  stageSz.cy + (LONG)pad;
+                if (maxY >= minY) stageY = std::clamp(stageY, minY, maxY);
+            }
+            return {stageX, stageY};
+        }
+        auto [stageX, stageY] = ComputeRestStageOrigin();
+        const bool holdEdgeForHover =
+            m_hovered && !m_expandFired && !m_popupWanted &&
+            g_settings.islandCollapsedPillExpand == 0 &&
+            m_edgeHideSpring.value > 0.05;
+        if ((m_edgeTucked || holdEdgeForHover) && !m_popupWanted) {
+            const bool atBottom = (std::clamp(g_settings.islandCollapsedPillPos, 0, 5) >= 3);
+            const LONG edgeY = atBottom
+                                   ? (m_workArea.bottom - stageSz.cy + (LONG)pad)
+                                   : (m_workArea.top - (LONG)pad);
+            stageY = m_edgeTucked
+                         ? edgeY
+                         : (atBottom ? std::max(stageY, edgeY) : std::min(stageY, edgeY));
+        }
+        return {stageX, stageY};
+    }
+
+    void Render(double now) {
+        if (!m_hwnd || !m_visible) return;
+        EnsureFormats();
+        const float s = m_scale;
+        const float pad = std::round(16.0f * s);
+        // Fixed stage size (Workspace 1 technique: zero window-resize jitter during morph!).
+        const SIZE stageSz{(LONG)std::ceil(340.0f * s + pad * 2.0f),
+                           (LONG)std::ceil(56.0f * s + pad * 2.0f)};
+
+        const int pos = std::clamp(g_settings.islandCollapsedPillPos, 0, 5);
+        const bool atBottom = m_useStackAnchor ? m_stackUp : (pos >= 3);
+        const bool atLeft = !m_useStackAnchor && (pos == 1 || pos == 4);
+        const bool atRight = !m_useStackAnchor && (pos == 2 || pos == 5);
+
+        const float curW = (float)std::max(30.0, m_wSpring.value);
+        const float curH = (float)std::max(24.0, m_hSpring.value);
+        const float vis = (float)std::clamp(m_visSpring.value, 0.0, 1.0);
+        const float entryScale = m_useStackAnchor ? (0.93f + 0.07f * vis) : 1.0f;
+        const float hScale = (float)std::clamp(m_hoverScaleSpring.value, 0.95, 1.08) *
+                             (float)std::clamp(m_pressSpring.value, 0.90, 1.05) * entryScale;
+        const float hGlow = (float)std::clamp(m_hoverGlowSpring.value, 0.0, 1.0);
+        const float pb = (float)std::clamp(m_popupSpring.value, 0.0, 1.0);
+        const float psw = (float)std::clamp(m_popupSwapSpring.value, 0.0, 1.0);
+        const float mf = (float)std::clamp(m_modeFadeSpring.value, 0.0, 1.0);
+        const float tuckRaw = m_useStackAnchor ? 0.0f : (float)std::clamp(m_edgeHideSpring.value, 0.0, 1.0);
+        const float tuck = tuckRaw * tuckRaw * (3.0f - 2.0f * tuckRaw);
+
+        const POINT stagePos{(LONG)std::lround(m_stageXSpring.value),
+                             (LONG)std::lround(m_stageYSpring.value)};
+
+        // Keep resting (un-tucked) pill rect synced so expanded Island always opens
+        // at the exact same anchor coordinate even when triggered from the tucked edge.
+        if (!m_useStackAnchor) {
+            const auto [restStageX, restStageY] = ComputeRestStageOrigin();
+            const auto [restW, restH] = ComputeTargetDims();
+            const float restLeft = atLeft  ? pad
+                                 : atRight ? (stageSz.cx - pad - restW)
+                                           : (stageSz.cx - restW) * 0.5f;
+            const float restTop = atBottom ? (stageSz.cy - pad - restH) : pad;
+            m_restPillScreenRect = {
+                restStageX + (LONG)std::floor(restLeft),
+                restStageY + (LONG)std::floor(restTop),
+                restStageX + (LONG)std::ceil(restLeft + restW),
+                restStageY + (LONG)std::ceil(restTop + restH)};
+        }
+
+        // Compute fractional pill rect inside fixed stage (zero 1px center wobble!).
+        const float pillLeft = atLeft    ? pad
+                             : atRight   ? (stageSz.cx - pad - curW)
+                                         : (stageSz.cx - curW) * 0.5f;
+        const float pillTop = atBottom ? (stageSz.cy - pad - curH) : pad;
+        const float cx = pillLeft + curW * 0.5f;
+        const float tuckW = std::min(curW, std::round(64.0f * m_baseScale));
+        const float tuckH = std::max(3.0f, std::round(4.0f * m_baseScale));
+        const float drawW = (curW + (tuckW - curW) * tuck) * hScale;
+        const float drawH = (curH + (tuckH - curH) * tuck) * hScale;
+        const float restCy = pillTop + curH * 0.5f;
+        const float edgeCy = atBottom ? (stageSz.cy - pad - drawH * 0.5f) : (pad + drawH * 0.5f);
+        const float cy = restCy + (edgeCy - restCy) * tuck;
+        const D2D1_RECT_F pill{cx - drawW * 0.5f, cy - drawH * 0.5f,
+                               cx + drawW * 0.5f, cy + drawH * 0.5f};
+        const float radius = std::min(drawH * 0.5f, std::min(drawW * 0.5f, std::round(26.0f * s)));
+
+        m_pillScreenRect = {
+            stagePos.x + (LONG)std::floor(pill.left),
+            stagePos.y + (LONG)std::floor(pill.top),
+            stagePos.x + (LONG)std::ceil(pill.right),
+            stagePos.y + (LONG)std::ceil(pill.bottom)};
+
+        const ResolvedMode mode = ResolveMode();
+        const bool isTrackCur = (m_popupCur.kind == PopupKind::TrackChange);
+        const bool tuckedVisual = (tuck >= 0.99f && pb <= 0.01f);
+        const bool animActive =
+            !tuckedVisual &&
+            ((pb < 0.95f && mode == ResolvedMode::Media && m_waveEnvSpring.value > 0.02) ||
+             (pb < 0.95f && (m_feed.micActive || m_feed.camActive || m_feed.hasNotification)) ||
+             (pb < 0.95f && mode == ResolvedMode::Battery && m_feed.batteryCharging) ||
+             (pb > 0.02f && isTrackCur && (m_trackArtLoading || TrackTitleScrolls())));
+        std::wstring key =
+            std::to_wstring(stagePos.x) + L"," + std::to_wstring(stagePos.y) + L"|" +
+            std::to_wstring((int)std::lround(drawW * 4)) + L"x" +
+            std::to_wstring((int)std::lround(drawH * 4)) + L"|" +
+            std::to_wstring((int)std::lround(vis * 255)) + L"|" +
+            std::to_wstring((int)std::lround(tuck * 255)) + L"|" +
+            std::to_wstring((int)std::lround(hGlow * 100)) + L"|" +
+            std::to_wstring((int)std::lround(pb * 255)) + L"|" +
+            std::to_wstring((int)std::lround(psw * 255)) + L"|" +
+            std::to_wstring((int)std::lround(m_barSpring.value * 200)) + L"|" +
+            std::to_wstring((int)m_popupCur.kind) + L"," + std::to_wstring((int)m_popupPrev.kind) + L"|" +
+            std::to_wstring(m_popupCur.level) + L"," + std::to_wstring(m_popupCur.muted ? 1 : 0) + L"," +
+            std::to_wstring((int)m_popupCur.glyph) + L"," + std::to_wstring(m_popupCur.color) + L"|" +
+            m_popupCur.title + L"|" + m_popupCur.sub + L"|" +
+            std::to_wstring((int)std::lround(mf * 100)) + L"|" +
+            std::to_wstring((int)mode) + L"|" +
+            std::to_wstring((int)m_prevMode) + L"|" +
+            std::to_wstring(m_feed.hasNotification ? 1 : 0) + L"|" +
+            std::to_wstring(m_feed.micActive ? 1 : 0) + L"|" +
+            std::to_wstring(m_feed.camActive ? 1 : 0) + L"|" +
+            m_feed.clockTime + L"|" + m_feed.clockDate + L"|" +
+            m_feed.weatherTemp + L"|" + m_feed.timerText + L"|" +
+            m_feed.transferText + L"|" + m_feed.mediaTitle + L"|" +
+            std::to_wstring(m_feed.mediaThumbSerial) + L"|" +
+            std::to_wstring(m_feed.cpuPct) + L"," + std::to_wstring(m_feed.ramPct) + L"|" +
+            std::to_wstring(m_feed.batteryPct) + L"," + std::to_wstring(m_feed.batteryCharging ? 1 : 0) + L"|" +
+            m_trackTitle + L"|" + std::to_wstring(m_trackThumbSerial) + L"|" +
+            std::to_wstring(g_theme.light ? 1 : 0) + L"|" +
+            std::to_wstring(LiquidGlassOn() ? 1 : 0) + L"|" +
+            std::to_wstring(m_liquid.StageState());
+        if (animActive) {
+            key += L"|t" + std::to_wstring((long long)(now * 60.0));
+        }
+        if (key == m_drawnKey) return;
+
+        if (!m_canvas.Begin(stageSz)) return;
+        m_drawnKey = key;
+        ID2D1RenderTarget* target = m_canvas.target.get();
+        ID2D1SolidColorBrush* brush = m_canvas.SolidBrush(Bg(1));
+        if (!target || !brush) {
+            m_canvas.Finish();
+            return;
+        }
+        if (m_trackLayerTarget != target) {
+            m_trackLayer = nullptr;
+            m_trackLayerTarget = target;
+        }
+
+        const bool liquid = LiquidGlassOn() && tuck < 0.25f;
+        const bool overLiquid = liquid && m_liquid.Shown();
+        if (!overLiquid) {
+            if (tuck < 0.92f) {
+                DrawI1SoftShadow(target, brush, pill, radius, s, vis * (1.0f - tuck), !atBottom);
+            }
+            brush->SetColor(Bg(1.0f));
+        } else {
+            brush->SetColor(D2D1::ColorF(0, 0, 0, 1.0f / 255.0f));
+        }
+        target->FillRoundedRectangle({pill, radius, radius}, brush);
+        if (!overLiquid) {
+            DrawI1ModernChrome(m_canvas, brush, pill, radius, vis * (1.0f - 0.55f * tuck), 0.065f, 0.90f);
+            if (tuck > 0.05f) {
+                // Sleek translucent hairline handle when tucked against the screen edge.
+                brush->SetColor(m_feed.hasNotification
+                                    ? D2D1::ColorF(1.0f, 0.27f, 0.23f, 0.72f * tuck)
+                                    : Fg(0.30f * tuck));
+                target->FillRoundedRectangle({pill, radius, radius}, brush);
+            }
+            // Pre-decode cover art so the bloom tint matches the track's cover color on frame 1.
+            if (mode == ResolvedMode::Media && !m_mediaArtBmp && !m_mediaArtBytes.empty()) {
+                EnsureDecodedBitmap(target, m_mediaArtBytes, m_mediaArtBmp,
+                                    &m_mediaArtAccent, &m_hasMediaArtAccent);
+            }
+            if (pb > 0.02f && m_popupCur.kind == PopupKind::TrackChange &&
+                !m_trackThumbBmp && !m_trackThumbBytes.empty()) {
+                EnsureDecodedBitmap(target, m_trackThumbBytes, m_trackThumbBmp,
+                                    &m_trackArtAccent, &m_hasTrackArtAccent);
+            }
+            // Subtle popup-aware accent bloom (tints gently to Volume/Brightness/Alert/TrackChange).
+            if (pb > 0.02f && m_popupCur.hasContent()) {
+                D2D1_COLOR_F bloomCol =
+                    (m_popupCur.kind == PopupKind::TrackChange)
+                        ? (m_hasTrackArtAccent
+                               ? D2D1::ColorF(m_trackArtAccent.r, m_trackArtAccent.g,
+                                              m_trackArtAccent.b, 0.12f * pb)
+                               : Accent(0.11f * pb))
+                        : PopupRgbColor(m_popupCur.color, 0.10f * pb);
+                brush->SetColor(bloomCol);
+                target->FillRoundedRectangle({pill, radius, radius}, brush);
+            } else if (tuck < 0.5f) {
+                const bool mediaBloom = (mode == ResolvedMode::Media && m_feed.mediaPlaying);
+                const float bloomAmt =
+                    mediaBloom
+                        ? 0.11f * (1.0f - tuck * 2.0f)
+                        : (hGlow > 0.02f ? 0.06f * hGlow * (1.0f - tuck * 2.0f) : 0.0f);
+                if (bloomAmt > 0.005f) {
+                    brush->SetColor(
+                        (mediaBloom && m_hasMediaArtAccent)
+                            ? D2D1::ColorF(m_mediaArtAccent.r, m_mediaArtAccent.g,
+                                           m_mediaArtAccent.b, bloomAmt)
+                            : Accent(bloomAmt));
+                    target->FillRoundedRectangle({pill, radius, radius}, brush);
+                }
+            }
+        }
+        if (hGlow > 0.01f) {
+            brush->SetColor(Fg(0.18f * hGlow));
+            target->DrawRoundedRectangle({pill, radius, radius}, brush, std::max(0.8f, 1.0f * s));
+        }
+
+        auto smoothstep = [](float x) {
+            x = std::clamp(x, 0.0f, 1.0f);
+            return x * x * (3.0f - 2.0f * x);
+        };
+
+        // Silky smoothstep crossfade + subtle scale/slide between:
+        // (1) Base Dynamic Island modes <-> Popups, and
+        // (2) Outgoing Popup (m_popupPrev) <-> Incoming Popup (m_popupCur).
+        const float contentFade = (tuck > 0.005f) ? smoothstep(1.0f - tuck * 1.9f) : 1.0f;
+        const float diAlpha =
+            (m_useStackAnchor ? 0.0f : smoothstep(1.0f - pb * 1.45f)) * contentFade;
+        const float popAlpha = m_useStackAnchor ? 1.0f : smoothstep((pb - 0.14f) / 0.86f);
+        const D2D1_POINT_2F pillCenter{cx, cy};
+
+        auto ensureSecondLayer = [&]() -> ID2D1Layer* {
+            if (!m_trackLayer) target->CreateLayer(m_trackLayer.put());
+            return m_trackLayer.get();
+        };
+
+        if (diAlpha > 0.01f) {
+            const float diScale = 0.96f + 0.04f * diAlpha;
+            const float diShiftY = -2.0f * s * (1.0f - diAlpha);
+            const D2D1_MATRIX_3X2_F diXform =
+                (pb > 0.01f)
+                    ? (D2D1::Matrix3x2F::Scale(diScale, diScale, pillCenter) *
+                       D2D1::Matrix3x2F::Translation(0.0f, diShiftY))
+                    : D2D1::Matrix3x2F::Identity();
+            const bool modeSwitching = (m_prevMode != mode && mf < 0.99f && popAlpha <= 0.01f);
+            if (modeSwitching && (1.0f - mf) * diAlpha > 0.01f) {
+                if (ID2D1Layer* l2 = ensureSecondLayer()) {
+                    target->PushLayer(
+                        D2D1::LayerParameters(pill, nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                              D2D1::IdentityMatrix(), (1.0f - mf) * diAlpha),
+                        l2);
+                    target->SetTransform(diXform);
+                    DrawDynamicContent(target, brush, pill, now, m_prevMode);
+                    target->SetTransform(D2D1::Matrix3x2F::Identity());
+                    target->PopLayer();
+                }
+            }
+            const float curAlpha = modeSwitching ? (mf * diAlpha) : diAlpha;
+            if (curAlpha > 0.01f) {
+                if (curAlpha < 0.995f) {
+                    target->PushLayer(
+                        D2D1::LayerParameters(pill, nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                              D2D1::IdentityMatrix(), curAlpha),
+                        m_canvas.ContentLayer());
+                } else {
+                    target->PushAxisAlignedClip(pill, D2D1_ANTIALIAS_MODE_ALIASED);
+                }
+                target->SetTransform(diXform);
+                DrawDynamicContent(target, brush, pill, now, mode);
+                target->SetTransform(D2D1::Matrix3x2F::Identity());
+                if (curAlpha < 0.995f) target->PopLayer();
+                else target->PopAxisAlignedClip();
+            }
+        }
+
+        if (popAlpha > 0.01f && m_popupCur.hasContent()) {
+            const float sw = smoothstep(psw);
+            const bool swapping = m_popupPrev.hasContent() && sw < 0.995f;
+            if (swapping) {
+                const float outAlpha = (1.0f - sw) * popAlpha;
+                if (outAlpha > 0.01f) {
+                    if (ID2D1Layer* l2 = ensureSecondLayer()) {
+                        const float outScale = 0.96f + 0.04f * (1.0f - sw);
+                        const float outShiftY = -3.0f * s * sw;
+                        target->PushLayer(
+                            D2D1::LayerParameters(pill, nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                                  D2D1::IdentityMatrix(), outAlpha),
+                            l2);
+                        target->SetTransform(
+                            D2D1::Matrix3x2F::Scale(outScale, outScale, pillCenter) *
+                            D2D1::Matrix3x2F::Translation(0.0f, outShiftY));
+                        DrawPopupContent(target, brush, pill, now, m_popupPrev, true);
+                        target->SetTransform(D2D1::Matrix3x2F::Identity());
+                        target->PopLayer();
+                    }
+                }
+            }
+            const float inAlpha = swapping ? (sw * popAlpha) : popAlpha;
+            if (inAlpha > 0.01f) {
+                const float inProgress = swapping ? sw : popAlpha;
+                const float inScale = 0.96f + 0.04f * inProgress;
+                const float inShiftY = 3.0f * s * (1.0f - inProgress);
+                const D2D1_MATRIX_3X2_F inXform =
+                    (inProgress < 0.995f)
+                        ? (D2D1::Matrix3x2F::Scale(inScale, inScale, pillCenter) *
+                           D2D1::Matrix3x2F::Translation(0.0f, inShiftY))
+                        : D2D1::Matrix3x2F::Identity();
+                if (inAlpha < 0.995f) {
+                    ID2D1Layer* layer = swapping ? m_canvas.ContentLayer() : ensureSecondLayer();
+                    if (layer) {
+                        target->PushLayer(
+                            D2D1::LayerParameters(pill, nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                                  D2D1::IdentityMatrix(), inAlpha),
+                            layer);
+                        target->SetTransform(inXform);
+                        DrawPopupContent(target, brush, pill, now, m_popupCur, false);
+                        target->SetTransform(D2D1::Matrix3x2F::Identity());
+                        target->PopLayer();
+                    }
+                } else {
+                    target->PushAxisAlignedClip(pill, D2D1_ANTIALIAS_MODE_ALIASED);
+                    DrawPopupContent(target, brush, pill, now, m_popupCur, false);
+                    target->PopAxisAlignedClip();
+                }
+            }
+        }
+
+        const float endAlpha = vis * (1.0f - 0.62f * tuck + 0.25f * tuck * hGlow);
+        m_canvas.End(m_hwnd, stagePos, std::clamp(endAlpha, 0.0f, 1.0f));
+        if (vis > 0.005f) {
+            if (!IsWindowVisible(m_hwnd)) {
+                ShowWindow(m_hwnd, SW_SHOWNOACTIVATE);
+            }
+            if (m_behindHwnd && m_behindHwnd != m_hwnd && IsWindowVisible(m_behindHwnd)) {
+                SetWindowPos(m_hwnd, m_behindHwnd, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            } else if (m_wanted) {
+                SetWindowPos(m_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            }
+        }
+        if (liquid && vis > 0.005f) {
+            GlassShape gs;
+            gs.rect = pill;
+            gs.radius = radius;
+            gs.tint = Bg(GlassTint(LiquidTint()));
+            gs.opacity = vis;
+            m_liquid.Show(m_hwnd, stagePos, stageSz, {gs});
+            if (overLiquid && !m_liquid.Shown()) {
+                m_drawnKey.clear();
+                Render(now);
+                return;
+            }
+        } else {
+            m_liquid.Hide();
+        }
+    }
+
+    HWND m_hwnd = nullptr;
+    HWND m_behindHwnd = nullptr;
+    winrt::com_ptr<ID2D1Factory> m_d2d;
+    winrt::com_ptr<IDWriteFactory> m_dwrite;
+    LayeredCanvas m_canvas;
+    GlassLayer m_liquid;
+    winrt::com_ptr<ID2D1Layer> m_trackLayer;
+    ID2D1RenderTarget* m_trackLayerTarget = nullptr;
+    winrt::com_ptr<IDWriteTextFormat> m_iconFmt, m_smallIconFmt, m_valFmt, m_subFmt, m_trackFmt;
+    winrt::com_ptr<IDWriteTypography> m_tabular;
+    float m_baseScale = 1.0f, m_scale = 1.0f, m_fmtScale = 0.0f;
+    bool m_visible = false, m_wanted = false, m_baseWanted = false;
+    bool m_useStackAnchor = false, m_stackUp = false;
+    POINT m_stackAnchor{};
+    bool m_hovered = false, m_pressed = false, m_tracking = false;
+    bool m_springsInit = false, m_expandFired = false;
+    bool m_edgeTucked = false;
+    double m_hoverEnteredAt = 0.0, m_lastAmbientAt = 0.0, m_edgeWakeAt = 0.0;
+    DiSpring m_wSpring, m_hSpring, m_hoverScaleSpring, m_hoverGlowSpring, m_pressSpring;
+    DiSpring m_visSpring, m_popupSpring, m_popupSwapSpring, m_barSpring, m_modeFadeSpring, m_waveEnvSpring;
+    DiSpring m_stageXSpring, m_stageYSpring, m_edgeHideSpring;
+    ResolvedMode m_curMode = ResolvedMode::Clock;
+    ResolvedMode m_prevMode = ResolvedMode::Clock;
+    RECT m_workArea{}, m_pillScreenRect{}, m_restPillScreenRect{};
+    DynamicPillFeed m_feed;
+    std::wstring m_drawnKey;
+
+    UINT m_mediaArtSerial = 0;
+    std::vector<BYTE> m_mediaArtBytes;
+    winrt::com_ptr<ID2D1Bitmap> m_mediaArtBmp;
+    winrt::com_ptr<ID2D1BitmapBrush> m_mediaArtBrush;
+    ID2D1Bitmap* m_mediaArtBrushSrc = nullptr;
+    D2D1_COLOR_F m_mediaArtAccent{0.39f, 0.82f, 1.0f, 1.0f};
+    bool m_hasMediaArtAccent = false;
+    D2D1_COLOR_F m_trackArtAccent{0.39f, 0.82f, 1.0f, 1.0f};
+    bool m_hasTrackArtAccent = false;
+
+    bool m_popupWanted = false, m_trackArtLoading = false;
+    PopupSnapshot m_popupCur, m_popupPrev;
+    std::wstring m_trackTitle, m_trackArtist, m_trackSource;
+    double m_popupExpiresAt = 0.0, m_trackArtRevealAt = 0.0, m_trackMarqueeStart = 0.0;
+    UINT m_trackThumbSerial = 0;
+    std::vector<BYTE> m_trackThumbBytes;
+    winrt::com_ptr<ID2D1Bitmap> m_trackThumbBmp;
+    winrt::com_ptr<ID2D1BitmapBrush> m_trackThumbBrush;
+    ID2D1Bitmap* m_trackThumbBrushSrc = nullptr;
+    winrt::com_ptr<ID2D1Bitmap> m_prevTrackThumbBmp;
+    winrt::com_ptr<ID2D1BitmapBrush> m_prevTrackThumbBrush;
+    ID2D1Bitmap* m_prevTrackThumbBrushSrc = nullptr;
+    std::wstring m_cachedTrackTitle;
+    float m_cachedTrackScale = 0.0f, m_cachedTrackW = 0.0f;
+    std::wstring m_cachedDimsKey;
+    float m_cachedTargetW = 0.0f, m_cachedTargetH = 0.0f;
+    std::wstring m_cachedClockTimeStr;
+    float m_cachedClockTimeScale = 0.0f, m_cachedClockTimeW = 0.0f;
+
+    std::function<void()> m_onExpand;
+    std::function<void(int)> m_onWheel;
+    std::function<void(int)> m_onVolumeWheel;
+    std::function<void()> m_onArmHideTimer;
+    std::function<void()> m_onTogglePin;
+    std::function<void()> m_onToggleTopBar;
+    std::function<void()> m_onOpenSettings;
+    std::function<bool()> m_isPinned;
+    std::function<bool()> m_isTopBarOpen;
+};
+
+LRESULT CALLBACK DynamicPillWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_NCCREATE) {
+        const auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lParam);
+        SetWindowLongPtrW(hWnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+        return TRUE;
+    }
+    if (auto* pill = reinterpret_cast<DynamicIslandPill*>(GetWindowLongPtrW(hWnd, GWLP_USERDATA))) {
+        return pill->HandleMessage(msg, wParam, lParam);
     }
     return DefWindowProcW(hWnd, msg, wParam, lParam);
 }
@@ -76320,12 +79599,12 @@ inline bool OverlayStackPopupBeforePanel() {
 
 inline PCWSTR OverlayStackRowName(int rowIdx, bool english) {
     if (rowIdx == 0) {
-        return english ? L"Island (edge)" : L"Ilha (borda)";
+        return english ? L"Extend Island (edge)" : L"Extend Island (borda)";
     }
     const int slotId =
         g_overlayStackOrder[std::clamp(rowIdx - 1, 0, kOverlayStackSlots - 1)];
     if (slotId == kStackSlotDashboard) {
-        return english ? L"Dashboard & Panels" : L"Dashboard e pain\u00E9is";
+        return english ? L"Island & Panels" : L"Island e pain\u00E9is";
     }
     return L"Popups (HUD)";
 }
@@ -77457,6 +80736,40 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
     void SetOpenSettingsCallback(std::function<void()> cb) {
         m_onOpenSettings = std::move(cb);
     }
+    void SetVolumeCallbacks(std::function<std::pair<int, bool>()> onQuery,
+                            std::function<void(int)> onStep,
+                            std::function<void()> onToggleMute) {
+        m_onQueryVolume = std::move(onQuery);
+        m_onVolumeStep = std::move(onStep);
+        m_onVolumeToggleMute = std::move(onToggleMute);
+    }
+    void SetTopBarToggleCallbacks(std::function<void()> onToggle,
+                                  std::function<void()> onTogglePin,
+                                  std::function<void()> onOpenSettings,
+                                  std::function<bool()> isTopBarOpen,
+                                  std::function<bool()> hasNotification,
+                                  std::function<bool()> isPinned) {
+        m_onToggleTopBar = std::move(onToggle);
+        m_onTogglePin = std::move(onTogglePin);
+        m_onTopBarSettings = std::move(onOpenSettings);
+        m_isTopBarOpen = std::move(isTopBarOpen);
+        m_hasNotification = std::move(hasNotification);
+        m_isUnifiedPinned = std::move(isPinned);
+    }
+    void RelayoutForToggleStyle() {
+        Layout();
+        if (IsOpen()) Render();
+    }
+    void RefreshVolumeCache(bool force = false) {
+        const double now = NowSeconds();
+        if (!force && m_volPct >= 0 && (now - m_volReadAt) < 0.8) return;
+        if (m_onQueryVolume) {
+            const auto [pct, muted] = m_onQueryVolume();
+            m_volPct = pct;
+            m_volMuted = muted;
+            m_volReadAt = now;
+        }
+    }
 
     int ActiveTab() const { return m_activeTab; }
     bool IsHardwareTabActive() const { return m_activeTab == kTabHardware; }
@@ -77796,6 +81109,11 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
         m_hoverHdrBtn = 0;
         m_hoverScrub = false;
         m_scrubbing = false;
+        m_hoverTopBar = false;
+        m_pressedTopBar = false;
+        m_topBarHoverAmt = 0.0f;
+        m_topBarPress = 0.0f;
+        m_topBarAngle = (m_isTopBarOpen && m_isTopBarOpen()) ? 180.0f : 0.0f;
         m_quickDropTile = -1;
         m_quickDragSrc = -1;
         m_quickDragHover = -1;
@@ -77844,6 +81162,8 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
         m_hoverRowRemove = false;
         m_hoverHdrBtn = 0;
         m_hoverScrub = false;
+        m_hoverTopBar = false;
+        m_pressedTopBar = false;
         m_tabAnimating = false;
         m_tabRefreshPending = false;
         m_wheelAccum = 0;
@@ -77871,6 +81191,7 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
         m_pressedArt = false;
         m_hoverArt = false;
         m_clipBarDragging = false;
+        m_pressedTopBar = false;
     }
 
     void OnDestroy() override {
@@ -77914,7 +81235,8 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
     bool StaysWhenDeactivated() const override {
         return m_quickKeepOpen ||
                (g_settings.islandDefaultPanel &&
-                g_settings.islandDefaultPanelStayOpen);
+                (g_settings.islandDefaultPanelStayOpen ||
+                 !g_settings.islandCollapsedPill));
     }
 
     bool OnTimer(UINT_PTR id) override {
@@ -77956,6 +81278,11 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
     }
 
     bool OnOtherButton(UINT msg, POINT pt) override {
+        if (msg == WM_RBUTTONUP && HasEmbeddedTopBarToggle() &&
+            InRect(EmbeddedTopBarHitRect(), (float)pt.x, (float)pt.y)) {
+            ShowEmbeddedTopBarMenu();
+            return false;
+        }
         if (m_activeTab != kTabQuickStrip) return false;
         int hdr = 0, row = -1;
         bool rm = false;
@@ -78094,6 +81421,23 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
             m_clipFlashId = 0;
             active = true;
         }
+        if (HasEmbeddedTopBarToggle()) {
+            const float targetAng = (m_isTopBarOpen && m_isTopBarOpen()) ? 180.0f : 0.0f;
+            const float targetHov = m_hoverTopBar ? 1.0f : 0.0f;
+            const float targetPrs = m_pressedTopBar ? 1.0f : 0.0f;
+            const float kA = 1.0f - std::exp(-(float)step / 0.065f);
+            const float kH = 1.0f - std::exp(-(float)step / 0.055f);
+            const float kP = 1.0f - std::exp(-(float)step / (m_pressedTopBar ? 0.025f : 0.060f));
+            m_topBarAngle += (targetAng - m_topBarAngle) * kA;
+            m_topBarHoverAmt += (targetHov - m_topBarHoverAmt) * kH;
+            m_topBarPress += (targetPrs - m_topBarPress) * kP;
+            if (std::fabs(targetAng - m_topBarAngle) < 0.35f) m_topBarAngle = targetAng;
+            else active = true;
+            if (std::fabs(targetHov - m_topBarHoverAmt) < 0.004f) m_topBarHoverAmt = targetHov;
+            else active = true;
+            if (std::fabs(targetPrs - m_topBarPress) < 0.004f) m_topBarPress = targetPrs;
+            else active = true;
+        }
         if (active) {
             m_idleMotion = false;
             return true;
@@ -78192,6 +81536,12 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
         }
 
         target->PopAxisAlignedClip();
+
+        // 3. Embedded Top-Bar collapse toggle (Mode 1 Ghost Icon or Mode 2 Right Rail)
+        // drawn above carousel clip so it stays fixed across all 7 tabs.
+        if (HasEmbeddedTopBarToggle()) {
+            DrawEmbeddedTopBarToggle(target, brush, now);
+        }
     }
 
     bool OnMouseMove(POINT pt) override {
@@ -78241,10 +81591,19 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
         }
         bool changed = false;
 
+        // Embedded Top-Bar collapse toggle hit-test (Modes 1 & 2) takes priority over rail/headers.
+        const bool nextTopBar =
+            HasEmbeddedTopBarToggle() && InRect(EmbeddedTopBarHitRect(), x, y);
+        if (nextTopBar != m_hoverTopBar) {
+            m_hoverTopBar = nextTopBar;
+            StartIslandAnimation();
+            changed = true;
+        }
+
         // Right slim vertical pagination dots hit-test
         int nextDot = -1;
         const float W = (float)m_size.cx;
-        if (HasRightCarouselRail() && x >= W - std::round(18 * s) && x <= W) {
+        if (!nextTopBar && HasRightCarouselRail() && x >= W - std::round(18 * s) && x <= W) {
             nextDot = HitRightDot(y);
         }
         if (nextDot != m_hoverDot) {
@@ -78261,7 +81620,8 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
                                    InRect(m_scrubHitRect, x, y);
             const bool nextTitle = m_snap.present && InRect(m_titleRect, x, y);
             const bool nextArt = HitMediaArt(x, y);
-            if (nextBtn != m_hoverBtn ||
+            const bool nextVol = InRect(m_volHitRect, x, y);
+            if (nextBtn != m_hoverBtn || nextVol != m_hoverVol ||
                 nextScrub != m_hoverScrub || nextTitle != m_hoverTitle || nextArt != m_hoverArt) {
                 changed = true;
             }
@@ -78276,6 +81636,7 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
             m_hoverScrub = nextScrub;
             m_hoverTitle = nextTitle;
             m_hoverArt = nextArt;
+            m_hoverVol = nextVol;
             m_clipBarHover = false;
         } else {
             int nextHdr = 0;
@@ -78309,10 +81670,11 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
 
     bool OnMouseLeave() override {
         const bool hadArt = m_hoverArt;
-        const bool had = (m_hoverBtn >= 0 || m_hoverScrub ||
+        const bool hadTop = m_hoverTopBar || m_pressedTopBar;
+        const bool had = (m_hoverBtn >= 0 || m_hoverScrub || m_hoverVol ||
                           m_hoverTitle || m_hoverDot >= 0 || m_hoverRow >= 0 ||
                           m_hoverRowRemove || m_hoverHdrBtn != 0 || m_hoverArt ||
-                          m_clipBarHover);
+                          m_clipBarHover || hadTop);
         m_hoverBtn = -1;
         m_hoverDot = -1;
         m_hoverRow = -1;
@@ -78321,14 +81683,23 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
         m_hoverScrub = false;
         m_hoverTitle = false;
         m_hoverArt = false;
+        m_hoverVol = false;
         m_clipBarHover = false;
-        if (hadArt) StartIslandAnimation();
+        m_hoverTopBar = false;
+        m_pressedTopBar = false;
+        if (hadArt || hadTop) StartIslandAnimation();
         return had;
     }
 
     bool OnMouseDown(POINT pt) override {
         const float x = (float)pt.x;
         const float y = (float)pt.y;
+        if (HasEmbeddedTopBarToggle() && InRect(EmbeddedTopBarHitRect(), x, y)) {
+            m_pressedTopBar = true;
+            SetCapture(m_hwnd);
+            StartIslandAnimation();
+            return true;
+        }
         // Right vertical pagination click takes priority
         if (g_settings.islandCarousel && m_hoverDot >= 0) {
             const auto vis = ActiveCarouselTabIds();
@@ -78337,6 +81708,14 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
                 if (targetId != m_activeTab) {
                     SetActiveTab(targetId, true);
                 }
+            }
+            return true;
+        }
+        if (m_activeTab == kTabMedia && InRect(m_volHitRect, x, y)) {
+            if (m_onVolumeToggleMute) {
+                m_onVolumeToggleMute();
+                RefreshVolumeCache(true);
+                if (IsOpen()) Render();
             }
             return true;
         }
@@ -78408,6 +81787,16 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
     bool OnMouseUp(POINT pt) override {
         const float x = (float)pt.x;
         const float y = (float)pt.y;
+        if (m_pressedTopBar) {
+            m_pressedTopBar = false;
+            if (GetCapture() == m_hwnd) ReleaseCapture();
+            StartIslandAnimation();
+            if (HasEmbeddedTopBarToggle() && InRect(EmbeddedTopBarHitRect(), x, y) &&
+                m_onToggleTopBar) {
+                m_onToggleTopBar();
+            }
+            return true;
+        }
         if (m_scrubbing) {
             if (GetCapture() == m_hwnd) ReleaseCapture();
             UpdateScrubAt(x, true);
@@ -78475,6 +81864,23 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
     bool OnWheel(int delta) override {
         if (delta == 0) return false;
         const double now = NowSeconds();
+        // Hover + wheel over the bottom-right volume pill on Media tab adjusts volume (#4).
+        if (m_activeTab == kTabMedia && !m_tabAnimating && m_onVolumeStep) {
+            bool overVol = m_hoverVol;
+            if (!overVol && m_hwnd) {
+                POINT pt{};
+                if (GetCursorPos(&pt) && ScreenToClient(m_hwnd, &pt)) {
+                    overVol = InRect(m_volHitRect, (float)pt.x, (float)pt.y);
+                }
+            }
+            if (overVol) {
+                const int steps = delta > 0 ? 1 : -1;
+                m_onVolumeStep(steps);
+                RefreshVolumeCache(true);
+                if (IsOpen()) Render();
+                return true;
+            }
+        }
         // Scroll over the cover art on the Media tab switches tracks
         // (scroll up = next, scroll down = previous) when enabled in settings.
         if (g_settings.islandMediaCoverWheel && m_activeTab == kTabMedia &&
@@ -78675,14 +82081,135 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
         return g_settings.islandCarousel && ActiveCarouselTabIds().size() > 1;
     }
 
+    bool HasEmbeddedTopBarToggle() const {
+        return m_onToggleTopBar &&
+               (g_settings.islandTopBarToggleStyle == 1 ||
+                g_settings.islandTopBarToggleStyle == 2);
+    }
+
     float ContentLeftEdge() const {
         return std::round(20.0f * m_scale);
     }
 
     float ContentRightEdge() const {
         const float W = (float)m_size.cx;
-        const float pad = HasRightCarouselRail() ? 22.0f : 20.0f;
+        const bool railSpace = HasRightCarouselRail() ||
+                               (g_settings.islandTopBarToggleStyle == 2 && m_onToggleTopBar);
+        const float pad = railSpace ? 22.0f : 20.0f;
         return W - std::round(pad * m_scale);
+    }
+
+    float HeaderRightEdge() const {
+        const float padR = ContentRightEdge();
+        if (g_settings.islandTopBarToggleStyle == 1 && m_onToggleTopBar) {
+            return padR - std::round(28.0f * m_scale);
+        }
+        return padR;
+    }
+
+    D2D1_RECT_F EmbeddedTopBarRect() const {
+        const float s = m_scale;
+        if (g_settings.islandTopBarToggleStyle == 1) {
+            // Mode 1: Ghost Icon inside top-right of card (24x24 box, 14-16px glyph).
+            const float sz = std::round(24.0f * s);
+            const float r = ContentRightEdge();
+            const float t = std::round(11.0f * s);
+            return {r - sz, t, r, t + sz};
+        }
+        // Mode 2: Integrated into Right Rail pagination dots column (above dots).
+        const float W = (float)m_size.cx;
+        const float H = (float)m_size.cy;
+        const auto vis = ActiveCarouselTabIds();
+        const int count = (int)vis.size();
+        const float railX = W - std::round(9.5f * s);
+        const float spacing = std::round(11.0f * s);
+        const float startY = (count > 1)
+                                 ? std::round(H * 0.5f - spacing * (count - 1) * 0.5f)
+                                 : std::round(H * 0.5f);
+        const float sz = std::round(18.0f * s);
+        const float cy = (count > 1)
+                             ? std::max(std::round(16.0f * s), startY - std::round(17.0f * s))
+                             : std::round(22.0f * s);
+        return {railX - sz * 0.5f, cy - sz * 0.5f, railX + sz * 0.5f, cy + sz * 0.5f};
+    }
+
+    D2D1_RECT_F EmbeddedTopBarHitRect() const {
+        const D2D1_RECT_F r = EmbeddedTopBarRect();
+        const float p = std::round(4.0f * m_scale);
+        return {r.left - p, r.top - p, r.right + p, r.bottom + p};
+    }
+
+    void ShowEmbeddedTopBarMenu() {
+        if (!m_hwnd) return;
+        HMENU menu = CreatePopupMenu();
+        if (!menu) return;
+        const bool topOpen = m_isTopBarOpen && m_isTopBarOpen();
+        const bool pinned = m_isUnifiedPinned && m_isUnifiedPinned();
+        AppendMenuW(menu, MF_STRING | (topOpen ? MF_CHECKED : 0), 1,
+                    Tr(L"Show Extend Island", L"Mostrar Extend Island"));
+        AppendMenuW(menu, MF_STRING | (pinned ? MF_CHECKED : 0), 2,
+                    Tr(L"Pin Island open", L"Fixar Island aberta"));
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, 3,
+                    Tr(L"Island settings...", L"Configurações da Island..."));
+        POINT pt{};
+        GetCursorPos(&pt);
+        SetForegroundWindow(m_hwnd);
+        const UINT cmd = TrackPopupMenu(
+            menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+            pt.x, pt.y, 0, m_hwnd, nullptr);
+        DestroyMenu(menu);
+        if (cmd == 1 && m_onToggleTopBar) m_onToggleTopBar();
+        else if (cmd == 2 && m_onTogglePin) m_onTogglePin();
+        else if (cmd == 3 && m_onTopBarSettings) m_onTopBarSettings();
+    }
+
+    void DrawEmbeddedTopBarToggle(ID2D1RenderTarget* target,
+                                  ID2D1SolidColorBrush* brush,
+                                  double /*now*/) {
+        const float s = m_scale;
+        const D2D1_RECT_F rc = EmbeddedTopBarRect();
+        const D2D1_POINT_2F c{(rc.left + rc.right) * 0.5f, (rc.top + rc.bottom) * 0.5f};
+        const float half = (rc.right - rc.left) * 0.5f;
+        const float h = std::clamp(m_topBarHoverAmt, 0.0f, 1.0f);
+        const float p = std::clamp(m_topBarPress, 0.0f, 1.0f);
+        const float sc = (1.0f - 0.08f * p);
+        const bool isRail = (g_settings.islandTopBarToggleStyle == 2);
+
+        // No outer border/ring at rest; soft circular backdrop appears only on hover.
+        if (h > 0.01f || p > 0.01f) {
+            const float a = (isRail ? 0.12f : 0.11f) * std::max(h, p);
+            brush->SetColor(Fg(a));
+            target->FillEllipse({c, half * sc, half * sc}, brush);
+        }
+
+        IDWriteTextFormat* fmt = isRail ? m_smallIconFmt.get() : m_iconFmt.get();
+        if (fmt) {
+            const WCHAR glyph = 0xE70D;  // ChevronDown -> rotates 180 deg to ChevronUp
+            D2D1_MATRIX_3X2_F prev{};
+            target->GetTransform(&prev);
+            target->SetTransform(
+                D2D1::Matrix3x2F::Scale(sc, sc, c) *
+                D2D1::Matrix3x2F::Rotation(m_topBarAngle, c) * prev);
+            // Mode 2 (Right Rail) stays subtle at 0.45 opacity at rest so it never
+            // overpowers the pagination dots below; Mode 1 (Ghost Icon) is crisp 0.68.
+            const float baseOp = isRail ? 0.45f : 0.68f;
+            const float op = baseOp + (0.96f - baseOp) * h;
+            brush->SetColor(Fg(op));
+            DrawGlyph(target, &glyph, 1, fmt, rc, brush);
+            target->SetTransform(prev);
+        }
+
+        // Unread notification indicator dot when top status bar is collapsed.
+        const bool topOpen = m_isTopBarOpen && m_isTopBarOpen();
+        const bool hasNoti = m_hasNotification && m_hasNotification();
+        if (!topOpen && hasNoti) {
+            const float dotR = std::round((isRail ? 2.1f : 2.6f) * s);
+            const D2D1_POINT_2F dc{rc.right - std::round((isRail ? 2.5f : 3.5f) * s),
+                                   rc.top + std::round((isRail ? 2.5f : 3.5f) * s)};
+            brush->SetColor(D2D1::ColorF(1.0f, 0.27f, 0.23f, 0.98f));
+            target->FillEllipse({dc, dotR, dotR}, brush);
+        }
     }
 
     D2D1_DRAW_TEXT_OPTIONS TabTextOpts() const {
@@ -78919,6 +82446,28 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
     }
 
     // ── TAB 0: MEDIA — flat rounded-square cover (Apple Music style) ────────
+    void DrawMediaVolumePill(ID2D1RenderTarget* target,
+                             ID2D1SolidColorBrush* brush,
+                             const D2D1_COLOR_F& accent) {
+        const float s = m_scale;
+        RefreshVolumeCache(false);
+        if (m_volRect.right <= m_volRect.left || m_volPct < 0) return;
+        const float vr = (m_volRect.bottom - m_volRect.top) * 0.5f;
+        brush->SetColor(m_hoverVol ? Fg(0.14f) : Fg(0.055f));
+        target->FillRoundedRectangle({m_volRect, vr, vr}, brush);
+        if (m_hoverVol) {
+            brush->SetColor(D2D1::ColorF(accent.r, accent.g, accent.b, 0.55f));
+            target->DrawRoundedRectangle({m_volRect, vr, vr}, brush, std::max(0.9f, 1.0f * s));
+        }
+        const WCHAR spk = m_volMuted ? 0xE74F
+                        : (m_volPct == 0 ? 0xE992
+                        : (m_volPct < 35 ? 0xE993
+                        : (m_volPct < 70 ? 0xE994 : 0xE995)));
+        brush->SetColor(m_volMuted ? D2D1::ColorF(1.0f, 0.30f, 0.28f, 0.96f)
+                                   : (m_hoverVol ? Fg(0.98f) : Fg(0.80f)));
+        if (m_iconFmt) DrawGlyph(target, &spk, 1, m_iconFmt.get(), m_volRect, brush);
+    }
+
     void DrawMediaTab(ID2D1RenderTarget* target, ID2D1SolidColorBrush* brush, double now) {
         const float s = m_scale;
         const float artR = std::round(14 * s);
@@ -78985,6 +82534,7 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
                     DrawSkipVector(target, brush, bc, i == 2, 0.90f * s);
                 }
             }
+            DrawMediaVolumePill(target, brush, accent);
             return;
         }
 
@@ -79324,6 +82874,9 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
                 DrawSkipVector(target, brush, bc, true, (0.90f - 0.10f * press) * s);
             }
         }
+
+        // Bottom-right compact Volume pill: hover + scroll to adjust volume, click to mute (#4).
+        DrawMediaVolumePill(target, brush, accent);
     }
 
     // ── TAB 1: TRANSFERS (1:1 Mod 2 compact card style) ──────────────────────
@@ -79332,14 +82885,15 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
         const float H = (float)m_size.cy;
         const float padL = ContentLeftEdge();
         const float padR = ContentRightEdge();
+        const float hdrR_x = HeaderRightEdge();
         const D2D1_DRAW_TEXT_OPTIONS tOpts = TabTextOpts();
-        const D2D1_RECT_F hdrR{padL, std::round(12 * s), padR - std::round(72 * s), std::round(30 * s)};
+        const D2D1_RECT_F hdrR{padL, std::round(12 * s), hdrR_x - std::round(72 * s), std::round(30 * s)};
         brush->SetColor(Fg(0.96f));
         const PCWSTR title = L"Transfers";
         target->DrawText(title, (UINT32)wcslen(title), m_headerFmt.get(), hdrR, brush, tOpts);
 
         // Right-aligned History / Active chip
-        const D2D1_RECT_F modeBtn{padR - std::round(64 * s), std::round(12 * s), padR, std::round(30 * s)};
+        const D2D1_RECT_F modeBtn{hdrR_x - std::round(64 * s), std::round(12 * s), hdrR_x, std::round(30 * s)};
         const bool modeHov = (m_hoverHdrBtn == 1);
         DrawMod2Card(target, brush, modeBtn, std::round(9 * s), modeHov);
         brush->SetColor(modeHov ? Accent(0.98f) : Fg(0.76f));
@@ -79510,7 +83064,7 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
         brush->SetColor(Fg(0.96f));
         const PCWSTR hwTitle = L"Hardware Monitor";
         target->DrawText(hwTitle, (UINT32)wcslen(hwTitle), m_headerFmt.get(),
-                         {padL, std::round(12 * s), padR, std::round(28 * s)}, brush, tOpts);
+                         {padL, std::round(12 * s), HeaderRightEdge(), std::round(28 * s)}, brush, tOpts);
 
         wchar_t cpuBuf[32], ramBuf[40], diskBuf[32];
         const int cpuPct = std::max(0, m_usage.cpu);
@@ -79664,14 +83218,15 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
         const auto& items = Shelf();
         const int total = (int)items.size();
 
+        const float hdrRight = HeaderRightEdge();
         brush->SetColor(Fg(0.96f));
         const PCWSTR title = L"File Tray";
         target->DrawText(title, (UINT32)wcslen(title), m_headerFmt.get(),
-                         {padL, std::round(12 * s), padR - std::round(110 * s), std::round(30 * s)}, brush, tOpts);
+                         {padL, std::round(12 * s), hdrRight - std::round(110 * s), std::round(30 * s)}, brush, tOpts);
 
         const float btnSz = std::round(20 * s);
         const float btnTop = std::round(11 * s);
-        const D2D1_RECT_F binBox{padR - btnSz, btnTop, padR, btnTop + btnSz};
+        const D2D1_RECT_F binBox{hdrRight - btnSz, btnTop, hdrRight, btnTop + btnSz};
         const D2D1_RECT_F pasteBox{binBox.left - std::round(6 * s) - btnSz, btnTop, binBox.left - std::round(6 * s), btnTop + btnSz};
         if (total > 0) {
             wchar_t cnt[48];
@@ -79762,7 +83317,7 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
     void ClipHeaderRects(D2D1_RECT_F* prevR, D2D1_RECT_F* pageR,
                          D2D1_RECT_F* nextR, D2D1_RECT_F* binR) const {
         const float s = m_scale;
-        const float padR = ContentRightEdge();
+        const float padR = HeaderRightEdge();
         const float top = std::round(11 * s);
         const float sz = std::round(20 * s);
         *binR = {padR - sz, top, padR, top + sz};
@@ -79972,17 +83527,18 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
         const float padR = ContentRightEdge();
         const D2D1_DRAW_TEXT_OPTIONS tOpts = TabTextOpts();
 
+        const float hdrRight = HeaderRightEdge();
         brush->SetColor(Fg(0.96f));
         const PCWSTR title = L"Bluetooth";
         target->DrawText(title, (UINT32)wcslen(title), m_headerFmt.get(),
-                         {padL, std::round(12 * s), padR - std::round(90 * s), std::round(30 * s)}, brush, tOpts);
+                         {padL, std::round(12 * s), hdrRight - std::round(90 * s), std::round(30 * s)}, brush, tOpts);
 
         if (!m_btDevices.empty()) {
             wchar_t cnt[48];
             swprintf_s(cnt, L"%zu %s", m_btDevices.size(), m_btDevices.size() == 1 ? L"device" : L"devices");
             brush->SetColor(m_hoverHdrBtn == 1 ? Accent(0.95f) : Fg(0.62f));
             target->DrawText(cnt, (UINT32)wcslen(cnt), m_smallTrailFmt.get(),
-                             {padL, std::round(12 * s), padR, std::round(30 * s)}, brush, tOpts);
+                             {padL, std::round(12 * s), hdrRight, std::round(30 * s)}, brush, tOpts);
         }
 
         const float listTop = std::round(34 * s);
@@ -80058,11 +83614,12 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
         const float W = (float)m_size.cx;
         const float padL = ContentLeftEdge();
         const float padR = ContentRightEdge();
+        const float hdrRight = HeaderRightEdge();
         const float listTop = std::round(34 * s);
         *outHdr = 0; *outRow = -1; *outRm = false;
 
         if (m_activeTab == kTabTransfers) {
-            const D2D1_RECT_F modeBtn{padR - std::round(64 * s), std::round(12 * s), padR, std::round(30 * s)};
+            const D2D1_RECT_F modeBtn{hdrRight - std::round(64 * s), std::round(12 * s), hdrRight, std::round(30 * s)};
             if (InRect(modeBtn, x, y)) { *outHdr = 1; return; }
             if (x >= padL && x <= padR && y >= listTop) {
                 const float rowH = m_trHistory ? std::round(36 * s) : std::round(58 * s);
@@ -80086,7 +83643,7 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
         } else if (m_activeTab == kTabFileTray) {
             const float btnSz = std::round(20 * s);
             const float btnTop = std::round(11 * s);
-            const D2D1_RECT_F binBox{padR - btnSz, btnTop, padR, btnTop + btnSz};
+            const D2D1_RECT_F binBox{hdrRight - btnSz, btnTop, hdrRight, btnTop + btnSz};
             const D2D1_RECT_F pasteBox{binBox.left - std::round(6 * s) - btnSz, btnTop, binBox.left - std::round(6 * s), btnTop + btnSz};
             if (InRect(pasteBox, x, y)) { *outHdr = 1; return; }
             if (!Shelf().empty() && InRect(binBox, x, y)) { *outHdr = 2; return; }
@@ -80124,7 +83681,7 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
                 }
             }
         } else if (m_activeTab == kTabBluetooth) {
-            if (y >= std::round(10 * s) && y <= std::round(32 * s) && x >= padL && x <= padR) {
+            if (y >= std::round(10 * s) && y <= std::round(32 * s) && x >= padL && x <= hdrRight) {
                 *outHdr = 1; return;
             }
             if (x >= padL && x <= padR && y >= listTop) {
@@ -80166,7 +83723,8 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
         const float navW = std::round(18 * s);
         const float pageW = std::round(26 * s);
         const float gap = std::round(4 * s);
-        *gearR = {padR - gearW, top, padR, top + h};
+        const float hdrRight = HeaderRightEdge();
+        *gearR = {hdrRight - gearW, top, hdrRight, top + h};
         if (QuickStripPageCount() > 1) {
             *nextR = {gearR->left - gap - navW, top, gearR->left - gap, top + h};
             *pageR = {nextR->left - pageW, top, nextR->left, top + h};
@@ -80372,7 +83930,7 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
                 }
             }
         } else if (m_hoverHdrBtn == 3) {
-            hint = L"Dashboard settings";
+            hint = L"Island settings";
         }
         const float hintLimit = (pageCount > 1) ? prevR.left : gearR.left;
         if (!hint.empty() && hintLimit > padL + titleW + std::round(24 * s)) {
@@ -81679,22 +85237,20 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
 
         const float padL = ContentLeftEdge();
         const float padR = ContentRightEdge();
-        const float artSz = std::round(76 * s);
+        const float artSz = std::round(80 * s);
         const float artX = padL;
-        const float artY = std::round(15 * s);
+        const float artY = std::round(16 * s);
         m_artRect = {artX, artY, artX + artSz, artY + artSz};
 
         const float textL = m_artRect.right + std::round(14 * s);
-        const float textR = padR;
-        m_titleRect = {textL, std::round(18 * s), textR, std::round(42 * s)};
-        m_artistRect = {textL, std::round(44 * s), textR, std::round(62 * s)};
+        const float textR = HeaderRightEdge();
+        m_titleRect = {textL, std::round(20 * s), textR, std::round(44 * s)};
+        m_artistRect = {textL, std::round(46 * s), padR, std::round(65 * s)};
         m_albumRect = {};
-        m_sourceRect = {textL, std::round(68 * s), textR, std::round(86 * s)};
+        m_sourceRect = {textL, std::round(72 * s), padR, std::round(92 * s)};
 
-        // Inline Apple Music scrubber: centered in the gap between the cover's
-        // shadow (~104) and the transport row (glyphs start ~135), with tighter
-        // horizontal time-label padding so the bar spans close to the card edges.
-        const float scrubY = std::round(114 * s);
+        // Inline Apple Music scrubber: balanced between cover art and bottom transport row.
+        const float scrubY = std::round(115 * s);
         const float timeW = std::round(32 * s);
         const float timeGap = std::round(4 * s);
         const float barLeft = padL + timeW + timeGap;
@@ -81705,8 +85261,8 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
         m_scrubHitRect = {barLeft - std::round(6 * s), scrubY - std::round(8 * s),
                           barRight + std::round(6 * s), scrubY + std::round(8 * s)};
 
-        // Centered Play/Pause + Prev/Next trio (SourceDock removed)
-        const float ctrlY = std::round(142 * s);
+        // Centered Play/Pause + Prev/Next trio anchored cleanly near bottom edge (#5).
+        const float ctrlY = std::round(147 * s);
         const float ctrlCx = std::round((padL + padR) * 0.5f);
         const float sp = std::round(52 * s);
         const float navR = std::round(15 * s);
@@ -81719,6 +85275,11 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
             m_btnHitRects[i] = {m_btnRects[i].left - hitPad, m_btnRects[i].top - hitPad,
                                 m_btnRects[i].right + hitPad, m_btnRects[i].bottom + hitPad};
         }
+        // Bottom-right circular Volume icon button (no % text, hover+wheel to step, click to mute).
+        const float volSz = std::round(28.0f * s);
+        m_volRect = {padR - volSz, ctrlY - volSz * 0.5f, padR, ctrlY + volSz * 0.5f};
+        m_volHitRect = {m_volRect.left - hitPad, m_volRect.top - hitPad,
+                        m_volRect.right + hitPad, m_volRect.bottom + hitPad};
     }
 
     // Tab carousel spring state
@@ -81783,6 +85344,22 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
     D2D1_RECT_F m_artRect{}, m_titleRect{}, m_artistRect{}, m_albumRect{}, m_sourceRect{};
     D2D1_RECT_F m_elRect{}, m_remRect{}, m_barRect{}, m_scrubHitRect{};
     D2D1_RECT_F m_btnRects[3]{}, m_btnHitRects[3]{};
+    D2D1_RECT_F m_volRect{}, m_volHitRect{};
+    bool m_hoverVol = false;
+    int m_volPct = -1;
+    bool m_volMuted = false;
+    double m_volReadAt = 0.0;
+    std::function<std::pair<int, bool>()> m_onQueryVolume;
+    std::function<void(int)> m_onVolumeStep;
+    std::function<void()> m_onVolumeToggleMute;
+    bool m_hoverTopBar = false, m_pressedTopBar = false;
+    float m_topBarAngle = 0.0f, m_topBarHoverAmt = 0.0f, m_topBarPress = 0.0f;
+    std::function<void()> m_onToggleTopBar;
+    std::function<void()> m_onTogglePin;
+    std::function<void()> m_onTopBarSettings;
+    std::function<bool()> m_isTopBarOpen;
+    std::function<bool()> m_hasNotification;
+    std::function<bool()> m_isUnifiedPinned;
 
     // Secondary tabs state (Transfers, Hardware, File Tray, Clipboard, Bluetooth)
     TrafficCollect::Snapshot m_transfersSnap;
@@ -87075,6 +90652,14 @@ class Island final : public DropTarget::Receiver {
         SyncVerticalOverlayStack(true);
     }
     void OnDefaultPanelStayOpenChanged() {
+        if (UnifiedIslandMode()) {
+            if (!g_settings.islandDefaultPanelStayOpen && m_unifiedPinned) {
+                m_unifiedPinned = false;
+                Wh_SetIntValue(L"unifiedIslandPinned", 0);
+            }
+            OnCollapsedPillSettingChanged();
+            return;
+        }
         if (g_settings.islandDefaultPanel &&
             g_settings.islandDefaultPanelStayOpen) {
             KillTimer(m_hwnd, kHoverCloseTimerId);
@@ -87089,6 +90674,79 @@ class Island final : public DropTarget::Receiver {
             m_hoverAwaySince = 0;
             SetTimer(m_hwnd, kHoverCloseTimerId, kHoverCloseTickMs, nullptr);
         }
+    }
+    void OnDynamicPillItemsChanged() {
+        UpdateUsageWatch();
+        UpdateWeatherWatch();
+        UpdatePrivacyWatch();
+        if (m_main) {
+            SyncUnifiedChrome();
+        }
+        StartAnimating();
+    }
+    void OnUnifiedClusterMouseLeave() {
+        if (!m_main || !m_hwnd) return;
+        if (!CollapsedPillActive() || !m_unifiedExpanded ||
+            m_unifiedPinned || g_settings.islandDefaultPanelStayOpen) {
+            return;
+        }
+        SetTimer(m_hwnd, kUnifiedLeaveTimerId, kUnifiedLeaveTickMs, nullptr);
+        UpdateUnifiedAutoCollapse(NowSeconds());
+        StartAnimating();
+    }
+    void OnCollapsedPillSettingChanged() {
+        if (!m_main) return;
+        UpdateUsageWatch();
+        UpdateWeatherWatch();
+        UpdatePrivacyWatch();
+        m_mediaPanel.RelayoutForToggleStyle();
+        CheckShown();
+        if (!UnifiedIslandMode()) {
+            m_dynamicPill.ClearTrackChange();
+            SyncUnifiedChrome();
+            if (m_away && m_visible && !m_notchGone) {
+                m_away = false;
+                if (m_hwnd) ShowWindow(m_hwnd, SW_SHOWNOACTIVATE);
+            }
+            StartAnimating();
+            return;
+        }
+        if (!g_settings.islandCollapsedPill) {
+            // Collapsed pill turned OFF -> keep unified Island expanded.
+            m_dynamicPill.ClearTrackChange();
+            m_unifiedExpanded = true;
+            m_unifiedAwaySince = 0.0;
+            m_defaultPanelDismissed = false;
+            if (m_topBarExpanded && m_visible) {
+                m_away = false;
+                if (m_hwnd) ShowWindow(m_hwnd, SW_SHOWNOACTIVATE);
+            }
+            if (m_visible && !m_minimized && !m_bannerWanted && !AnyPanelOpen()) {
+                OpenDefaultPanel();
+            }
+        } else if (m_unifiedPinned || g_settings.islandDefaultPanelStayOpen) {
+            m_unifiedExpanded = true;
+            m_defaultPanelDismissed = false;
+            if (m_visible && !m_minimized && !m_bannerWanted && !AnyPanelOpen()) {
+                OpenDefaultPanel();
+            }
+        } else {
+            // Collapsed pill turned ON -> smoothly collapse if cursor isn't over it.
+            if (m_unifiedExpanded && !m_mediaPanel.IsOpen()) {
+                m_unifiedExpanded = false;
+            }
+        }
+        SyncVerticalOverlayStack(true);
+        SyncUnifiedChrome();
+        m_dynamicPill.WakeFromEdgeHide(NowSeconds());
+        ArmDynamicPillHideTimer();
+        StartAnimating();
+    }
+    void ReloadUnifiedSavedState() {
+        if (!m_main) return;
+        m_topBarExpanded = Wh_GetIntValue(L"topIslandBarOpen", 0) != 0;
+        m_unifiedPinned = Wh_GetIntValue(L"unifiedIslandPinned", 0) != 0;
+        OnCollapsedPillSettingChanged();
     }
     void OnQuickStripGridChanged() {
         m_mediaPanel.OnQuickStripGridChanged();
@@ -87828,7 +91486,10 @@ class Island final : public DropTarget::Receiver {
     // The app in front, or its keyboard, may have changed: looked at a
     // moment later (several events come at once).
     void CheckInputMethodSoon() {
-        if (m_hwnd && m_main && g_settings.islandInputMethod) {
+        if (m_hwnd && m_main &&
+            (g_settings.islandInputMethod ||
+             (g_settings.islandStatusNotices &&
+              g_settings.islandNoticeInputMethod))) {
             SetTimer(m_hwnd, kInputMethodTimerId, kInputMethodWaitMs, nullptr);
         }
     }
@@ -87967,9 +91628,17 @@ class Island final : public DropTarget::Receiver {
     }
     bool PointInIslandOrPopup(POINT pt) const {
         RECT r{};
-        if (m_hwnd && IsWindowVisible(m_hwnd) && GetWindowRect(m_hwnd, &r) &&
+        if (m_hwnd && !m_away && IsWindowVisible(m_hwnd) && GetWindowRect(m_hwnd, &r) &&
             PtInRect(&r, pt)) {
             return true;
+        }
+        if (m_topBarToggle.IsVisible() && m_topBarToggle.Window() &&
+            GetWindowRect(m_topBarToggle.Window(), &r) && PtInRect(&r, pt)) {
+            return true;
+        }
+        if (m_dynamicPill.IsVisible() && m_dynamicPill.Window()) {
+            const RECT pr = m_dynamicPill.PillScreenRect();
+            if (PtInRect(&pr, pt)) return true;
         }
         if (m_hud.IsExpanded() && m_hud.Window() &&
             IsWindowVisible(m_hud.Window()) &&
@@ -87988,8 +91657,13 @@ class Island final : public DropTarget::Receiver {
         if (m_hud.IsExpanded()) {
             m_hud.CollapseAndHide();
         }
+        if (CollapsedPillActive() && m_unifiedExpanded && !m_unifiedPinned &&
+            !g_settings.islandDefaultPanelStayOpen) {
+            CollapseUnifiedIsland();
+        }
         const bool keepDefault = g_settings.islandDefaultPanel &&
-                                 g_settings.islandDefaultPanelStayOpen;
+                                 (g_settings.islandDefaultPanelStayOpen ||
+                                  !g_settings.islandCollapsedPill);
         if (!keepDefault && m_defaultPanel && m_defaultPanel->IsOpen()) {
             m_defaultPanelDismissed = true;
             m_defaultPanelAuto = false;
@@ -88088,7 +91762,533 @@ class Island final : public DropTarget::Receiver {
     MediaPanel m_mediaPanel;
     SideText m_transfersText;
     IslandHud m_hud;
+    TopBarToggleButton m_topBarToggle;
+    DynamicIslandPill m_dynamicPill;
+    bool m_topBarExpanded = false;
+    bool m_topBarAutoForNoti = false;
+    bool m_unifiedExpanded = false;
+    bool m_unifiedPinned = false;
+    double m_unifiedAwaySince = 0.0;
+    double m_unifiedOpenedAt = 0.0;
+    bool m_dpHideTimerArmed = false;
+    double m_dpHideTimerDueAt = 0.0;
     I1Modules::AudioHud::VolumeWatcher m_volWatcher;
+
+    void KillDynamicPillHideTimer() {
+        if (m_hwnd && m_dpHideTimerArmed) {
+            KillTimer(m_hwnd, kDynamicPillHideTimerId);
+        }
+        m_dpHideTimerArmed = false;
+        m_dpHideTimerDueAt = 0.0;
+    }
+    void ArmDynamicPillHideTimer() {
+        if (!m_main || !m_hwnd) return;
+        const int timeout = std::clamp(g_settings.islandDynamicPillHideTimeout,
+                                       kDynamicPillHideTimeoutMin,
+                                       kDynamicPillHideTimeoutMax);
+        if (!CollapsedPillActive() || m_unifiedExpanded || timeout <= 0 ||
+            !m_visible || m_minimized || m_dynamicPill.IsEdgeTucked() ||
+            m_dynamicPill.IsPopupActive() || m_dynamicPill.IsHovered()) {
+            KillDynamicPillHideTimer();
+            return;
+        }
+        const double now = NowSeconds();
+        const double rem = m_dynamicPill.RemainingEdgeHideSeconds(now);
+        if (rem < 0.0) {
+            KillDynamicPillHideTimer();
+            return;
+        }
+        const double dueAt = now + rem;
+        if (m_dpHideTimerArmed && std::fabs(dueAt - m_dpHideTimerDueAt) < 0.15) {
+            return;
+        }
+        const UINT ms = (UINT)std::clamp(rem * 1000.0 + 50.0, 80.0, 65000.0);
+        SetTimer(m_hwnd, kDynamicPillHideTimerId, ms, nullptr);
+        m_dpHideTimerArmed = true;
+        m_dpHideTimerDueAt = dueAt;
+    }
+
+    bool TopBarEffectivelyOpen() const {
+        return m_topBarExpanded || m_topBarAutoForNoti;
+    }
+    void PlaceTopBarBehindPanel() {
+        if (!m_hwnd || !m_mediaPanel.Window() ||
+            !IsWindowVisible(m_mediaPanel.Window())) {
+            return;
+        }
+        HWND after = m_mediaPanel.BackmostWindow();
+        if (after && after != m_hwnd) {
+            SetWindowPos(m_hwnd, after, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            m_liquid.FollowOwner();
+        }
+    }
+    bool UnifiedIslandMode() const {
+        return m_main && !m_bar && m_notch < 0 && g_settings.islandDefaultPanel;
+    }
+    bool CollapsedPillActive() const {
+        return UnifiedIslandMode() && g_settings.islandCollapsedPill;
+    }
+    bool DynamicPillTakesPopup() const {
+        return m_main && CollapsedPillActive() && !m_unifiedExpanded &&
+               m_visible && !m_minimized && !AnySecondaryPanelOpen() &&
+               !m_bannerWanted && m_bannerAmount <= 0.01;
+    }
+    double HudDurationSec() const {
+        return std::clamp(g_settings.islandHudDuration,
+                          kHudDurationMin, kHudDurationMax) / 10.0;
+    }
+    void PrepareDynamicPillForPopup() {
+        m_hud.Hide();
+        const RECT work = HudWorkArea();
+        m_dynamicPill.PrepareWorkArea(work, m_scale);
+        const HudStackSlot slot = ComputeHudStackSlot();
+        const LONG offsetY = (LONG)std::lround(
+            std::clamp(g_settings.islandHudOffsetY, kHudOffsetYMin, kHudOffsetYMax) * m_scale);
+        POINT anchor = slot.anchor;
+        anchor.y += slot.stackUp ? -offsetY : offsetY;
+        m_dynamicPill.SetPopupStackAnchor(anchor, slot.stackUp);
+    }
+    void ShowHudVolume(int pct, bool muted) {
+        PrepareDynamicPillForPopup();
+        m_dynamicPill.ShowVolume(pct, muted, HudDurationSec());
+        StartAnimating();
+    }
+    void ShowHudBrightness(int pct) {
+        PrepareDynamicPillForPopup();
+        m_dynamicPill.ShowBrightness(pct, HudDurationSec());
+        StartAnimating();
+    }
+    void ShowHudAlert(WCHAR glyph, int color, const std::wstring& title,
+                      const std::wstring& sub, double durationSec = 2.6) {
+        const double dur = durationSec > 0.0 ? HudDurationSec() : 2.6;
+        PrepareDynamicPillForPopup();
+        m_dynamicPill.ShowAlert(glyph, color, title, sub, dur);
+        StartAnimating();
+    }
+    bool TopBarSuppressed() const {
+        if (!UnifiedIslandMode()) return false;
+        if (m_bannerWanted || m_bannerAmount > 0.01) return false;
+        // When Dynamic Pill is OFF and classic auto-hide minimized the Island,
+        // keep the single thin edge activation strip visible so it can reopen.
+        if (!g_settings.islandCollapsedPill && m_minimized) return false;
+        if (!TopBarEffectivelyOpen()) return true;
+        if (g_settings.islandCollapsedPill && !m_unifiedExpanded) return true;
+        return false;
+    }
+    bool HasActiveNotification() const {
+        return m_unseen || !m_unreadApps.empty();
+    }
+    bool AnySecondaryPanelOpen() const {
+        for (const Panel* p : Panels()) {
+            if (p && p != &m_mediaPanel && p->IsOpen()) return true;
+        }
+        return false;
+    }
+    void InitUnifiedChrome() {
+        if (!m_main) return;
+        m_topBarToggle.AttachFactories(m_d2d.get(), m_dwrite.get());
+        m_topBarToggle.SetClickHandler([this]() { ToggleTopBarExpanded(); });
+        m_topBarToggle.SetContextHandlers(
+            [this]() {
+                OpenSettingsWindow();
+                m_settingsWindow.GoToTab(kTabDefaultPanel);
+            },
+            [this]() {
+                m_unifiedPinned = !m_unifiedPinned;
+                Wh_SetIntValue(L"unifiedIslandPinned", m_unifiedPinned ? 1 : 0);
+                if (m_unifiedPinned) {
+                    ExpandUnifiedIsland(true);
+                } else {
+                    m_unifiedAwaySince = 0.0;
+                    StartAnimating();
+                }
+            },
+            [this]() { return m_unifiedPinned; });
+        m_dynamicPill.AttachFactories(m_d2d.get(), m_dwrite.get());
+        m_dynamicPill.SetVolumeWheelCallback([this](int step) {
+            m_volWatcher.AdjustStep(step);
+        });
+        m_dynamicPill.SetArmHideTimerCallback([this]() {
+            ArmDynamicPillHideTimer();
+        });
+        m_dynamicPill.SetCallbacks(
+            [this]() { ExpandUnifiedIsland(false); },
+            [](int step) {
+                SendMediaCommand(step > 0 ? MediaCommand::Next : MediaCommand::Previous);
+            },
+            [this]() {
+                m_unifiedPinned = !m_unifiedPinned;
+                Wh_SetIntValue(L"unifiedIslandPinned", m_unifiedPinned ? 1 : 0);
+                if (m_unifiedPinned) {
+                    ExpandUnifiedIsland(true);
+                } else {
+                    m_unifiedAwaySince = 0.0;
+                    StartAnimating();
+                }
+            },
+            [this]() { ToggleTopBarExpanded(); },
+            [this]() {
+                OpenSettingsWindow();
+                m_settingsWindow.GoToTab(kTabDefaultPanel);
+            },
+            [this]() { return m_unifiedPinned; },
+            [this]() { return TopBarEffectivelyOpen(); });
+    }
+    void ToggleTopBarExpanded() {
+        if (m_topBarAutoForNoti && !m_topBarExpanded) {
+            m_topBarAutoForNoti = false;
+            m_topBarExpanded = false;
+        } else {
+            m_topBarExpanded = !m_topBarExpanded;
+            if (!m_topBarExpanded) m_topBarAutoForNoti = false;
+        }
+        Wh_SetIntValue(L"topIslandBarOpen", m_topBarExpanded ? 1 : 0);
+        if (TopBarEffectivelyOpen() && m_visible) {
+            m_away = false;
+            if (!m_shownOnce && m_hwnd) {
+                m_shownOnce = true;
+                ShowWindow(m_hwnd, SW_SHOWNOACTIVATE);
+            }
+            if (CollapsedPillActive() && !m_unifiedExpanded) {
+                ExpandUnifiedIsland(false);
+                return;
+            }
+        } else if (UnifiedIslandMode()) {
+            PlaceTopBarBehindPanel();
+        }
+        SyncVerticalOverlayStack(true);
+        SyncUnifiedChrome();
+        StartAnimating();
+    }
+    void ExpandUnifiedIsland(bool pin) {
+        if (!UnifiedIslandMode() || !m_visible || m_minimized) return;
+        if (pin) {
+            m_unifiedPinned = true;
+            Wh_SetIntValue(L"unifiedIslandPinned", 1);
+        }
+        m_unifiedExpanded = true;
+        m_unifiedAwaySince = 0.0;
+        m_unifiedOpenedAt = NowSeconds();
+        m_defaultPanelDismissed = false;
+        KillDynamicPillHideTimer();
+        m_dynamicPill.ClearTrackChange();
+        // When opening the Island while unread notifications exist, automatically
+        // open the top Island bar too so the notification list / app badges show.
+        if (!m_topBarExpanded && HasActiveNotification()) {
+            m_topBarAutoForNoti = true;
+        }
+        if (TopBarEffectivelyOpen()) {
+            m_away = false;
+            if (!m_shownOnce && m_hwnd) {
+                m_shownOnce = true;
+                ShowWindow(m_hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+        if (!m_mediaPanel.IsOpen() && !AnySecondaryPanelOpen()) {
+            OpenDefaultPanel();
+        }
+        SyncVerticalOverlayStack(true);
+        SyncUnifiedChrome();
+        StartAnimating();
+    }
+    void CollapseUnifiedIsland() {
+        if (!CollapsedPillActive()) return;
+        m_unifiedExpanded = false;
+        m_topBarAutoForNoti = false;
+        m_unifiedAwaySince = 0.0;
+        if (m_hwnd) KillTimer(m_hwnd, kUnifiedLeaveTimerId);
+        m_defaultPanel = nullptr;
+        m_defaultPanelAuto = false;
+        if (m_mediaPanel.IsOpen()) {
+            m_mediaPanel.Close();
+        }
+        PlaceTopBarBehindPanel();
+        SyncUnifiedChrome();
+        ArmDynamicPillHideTimer();
+        StartAnimating();
+    }
+    DynamicPillFeed BuildDynamicPillFeed() const {
+        DynamicPillFeed f;
+        // Clock & configurable date reusing Clock & Calendar format settings (#6).
+        SYSTEMTIME st{};
+        GetLocalTime(&st);
+        f.clockTime = FormatClockTime(st, ClockShowsSeconds());
+        const int dateFmt = std::clamp(g_settings.islandDynamicPillDateFormat, 0, 4);
+        if (dateFmt != 4) {
+            WCHAR dbuf[64]{};
+            PCWSTR pat = L"ddd d";
+            if (dateFmt == 1) {
+                pat = g_settings.clockDateOrder == 2 ? L"MM/dd"
+                    : g_settings.clockDateOrder == 3 ? L"MM-dd"
+                                                     : L"dd/MM";
+            } else if (dateFmt == 2) {
+                pat = g_settings.clockDateOrder == 1 ? L"d MMM" : L"MMM d";
+            } else if (dateFmt == 3) {
+                pat = L"dddd d";
+            }
+            if (GetDateFormatEx(DateLocale(), 0, &st, pat, dbuf, ARRAYSIZE(dbuf), nullptr) > 0) {
+                f.clockDate = dbuf;
+            }
+        }
+        // Media (Now Playing).
+        f.mediaPresent = m_mediaShown.present;
+        f.mediaPlaying = m_mediaShown.present && m_mediaShown.playing;
+        f.mediaTitle = m_mediaShown.title;
+        f.mediaArtist = m_mediaShown.artist;
+        f.mediaThumbSerial = m_mediaShown.thumbnailSerial;
+        if (!m_mediaShown.thumbnail.empty()) {
+            f.mediaThumbBytes = &m_mediaShown.thumbnail;
+        }
+        // Weather (already cached by timer, zero network).
+        const WeatherData w = GetWeather();
+        if (w.valid) {
+            f.weatherValid = true;
+            const bool isDay = st.wHour >= 6 && st.wHour < 18;
+            f.weatherGlyph = WeatherEmoji(w.code, isDay);
+            const double temp = g_settings.weatherUnit == 1 ? (w.temperature * 9.0 / 5.0 + 32.0) : w.temperature;
+            f.weatherTemp = std::to_wstring((int)std::lround(temp)) + L"°";
+        }
+        // System CPU / RAM.
+        const UsageDetails u = GetUsage();
+        f.cpuPct = u.cpu;
+        f.ramPct = u.ram;
+        if (f.ramPct < 0) {
+            MEMORYSTATUSEX mem{sizeof(mem)};
+            if (GlobalMemoryStatusEx(&mem)) {
+                f.ramPct = (int)mem.dwMemoryLoad;
+            }
+        }
+        // Battery.
+        f.batteryPct = m_batteryLevel;
+        f.batteryCharging = m_batteryOnPower;
+        // Timer / Pomodoro / Stopwatch (check active clock).
+        auto fmtSec = [](int totalSec) -> std::wstring {
+            totalSec = std::max(0, totalSec);
+            const int h = totalSec / 3600;
+            const int m = (totalSec % 3600) / 60;
+            const int s = totalSec % 60;
+            WCHAR t[32]{};
+            if (h > 0) swprintf_s(t, L"%d:%02d:%02d", h, m, s);
+            else swprintf_s(t, L"%02d:%02d", m, s);
+            return t;
+        };
+        if (g_timer.clocks[(int)TimerMode::Pomodoro].Active()) {
+            const auto& c = g_timer.clocks[(int)TimerMode::Pomodoro];
+            const int total = std::max(1, g_timer.onBreak ? g_timer.breakSeconds : g_timer.focusSeconds);
+            const int rem = std::max(0, total - (int)std::floor(c.Counted()));
+            f.timerActive = true;
+            f.timerRunning = c.running;
+            f.timerProgress = std::clamp((float)rem / (float)total, 0.0f, 1.0f);
+            f.timerText = fmtSec(rem);
+        } else if (g_timer.clocks[(int)TimerMode::Timer].Active()) {
+            const auto& c = g_timer.clocks[(int)TimerMode::Timer];
+            const int total = std::max(1, g_timer.seconds);
+            const int rem = std::max(0, total - (int)std::floor(c.Counted()));
+            f.timerActive = true;
+            f.timerRunning = c.running;
+            f.timerProgress = std::clamp((float)rem / (float)total, 0.0f, 1.0f);
+            f.timerText = fmtSec(rem);
+        } else if (g_timer.clocks[(int)TimerMode::Stopwatch].Active()) {
+            const auto& c = g_timer.clocks[(int)TimerMode::Stopwatch];
+            const int elapsed = (int)std::floor(c.Counted());
+            f.timerActive = true;
+            f.timerRunning = c.running;
+            f.timerProgress = (float)(elapsed % 60) / 60.0f;
+            f.timerText = fmtSec(elapsed);
+        }
+        // Active file transfers (lock-only read, never wakes worker).
+        double rate = 0.0;
+        int tCount = 0;
+        double prog = -1.0;
+        if (I1Modules::Transfers::ActiveSummary(&rate, &tCount, &prog) && tCount > 0) {
+            f.transferActive = true;
+            f.transferProgress = (float)prog;
+            if (prog >= 0.0) {
+                f.transferText = std::to_wstring((int)std::lround(prog * 100.0)) + L"%";
+            } else if (rate >= 1024.0 * 1024.0) {
+                WCHAR rb[32]{};
+                swprintf_s(rb, L"%.1f MB/s", rate / (1024.0 * 1024.0));
+                f.transferText = rb;
+            } else if (rate >= 1024.0) {
+                WCHAR rb[32]{};
+                swprintf_s(rb, L"%.0f KB/s", rate / 1024.0);
+                f.transferText = rb;
+            } else {
+                f.transferText = std::to_wstring(tCount) + L" active";
+            }
+        }
+        // Privacy (Mic / Camera).
+        f.micActive = !m_privacy.microphone.empty();
+        f.camActive = !m_privacy.camera.empty();
+        f.privacyApp = f.camActive ? m_privacy.camera : m_privacy.microphone;
+        // Notifications dot.
+        f.hasNotification = HasActiveNotification();
+        return f;
+    }
+    void SyncUnifiedChrome() {
+        if (!m_main) return;
+        const RECT work = HudWorkArea();
+        const bool unified = UnifiedIslandMode();
+        const bool canShow = unified && m_visible && !m_minimized;
+
+        // 1. Detached top-right toggle button (Mode 0 only; Modes 1 & 2 render inside MediaPanel).
+        const RECT cardRc = m_mediaPanel.AnchorScreenRect();
+        const bool toggleWanted = canShow && g_settings.islandTopBarToggleStyle == 0 &&
+                                  m_mediaPanel.AnchorVisible() && m_mediaPanel.IsOpen();
+        m_topBarToggle.Sync(toggleWanted, TopBarEffectivelyOpen(),
+                            HasActiveNotification(), cardRc, work, m_scale,
+                            m_mediaPanel.OpenProgress());
+
+        // 2. Collapsed Dynamic Island Pill (Requirements 2, 3, 5, 6):
+        // Synchronized handoff with m_mediaPanel open/close progress so there is
+        // zero blank gap and zero ghost overlap during morph transitions.
+        m_mediaPanel.SetMorphToPill(CollapsedPillActive());
+        const float panelProg = m_mediaPanel.OpenProgress();
+        const bool panelCoveringPill =
+            m_unifiedExpanded ? (panelProg >= 0.16f || m_dynamicPill.IsEdgeTucked())
+                              : (panelProg > 0.32f);
+        const bool pillWanted =
+            canShow && g_settings.islandCollapsedPill && !panelCoveringPill &&
+            !AnySecondaryPanelOpen() && !m_bannerWanted && m_bannerAmount <= 0.01;
+        DynamicPillFeed feed;
+        if (pillWanted || m_dynamicPill.IsVisible()) {
+            feed = BuildDynamicPillFeed();
+        }
+        HWND behindPanel = (m_mediaPanel.Window() &&
+                            IsWindowVisible(m_mediaPanel.Window()))
+                               ? m_mediaPanel.BackmostWindow()
+                               : nullptr;
+        m_dynamicPill.SyncState(pillWanted, work, m_scale, feed, behindPanel);
+        ArmDynamicPillHideTimer();
+    }
+    bool CursorInUnifiedCluster(POINT cursor, bool* outStrictlyInsideHwnd = nullptr) const {
+        if (outStrictlyInsideHwnd) *outStrictlyInsideHwnd = false;
+        const RECT card = m_mediaPanel.AnchorScreenRect();
+        if (m_mediaPanel.AnchorVisible() && card.right > card.left && card.bottom > card.top) {
+            if (PtInRect(&card, cursor)) {
+                if (outStrictlyInsideHwnd) *outStrictlyInsideHwnd = true;
+                return true;
+            }
+            RECT expCard = card;
+            const int pad = (int)std::round(2 * m_scale);
+            InflateRect(&expCard, pad, pad);
+            if (PtInRect(&expCard, cursor)) return true;
+            // Narrow pill-column bridge from screen edge into the opened card so
+            // hovering a tucked edge with large margin never prematurely collapses.
+            if (CollapsedPillActive() && g_settings.islandDynamicPillHideTimeout > 0) {
+                const RECT work = HudWorkArea();
+                const RECT rest = m_dynamicPill.RestPillScreenRect();
+                if (work.bottom > work.top && rest.right > rest.left) {
+                    const bool atBottom = m_dynamicPill.IsAtBottom();
+                    RECT edgeBridge{
+                        rest.left - 4,
+                        atBottom ? card.bottom : work.top,
+                        rest.right + 4,
+                        atBottom ? work.bottom : card.top};
+                    if (edgeBridge.bottom >= edgeBridge.top &&
+                        PtInRect(&edgeBridge, cursor)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        if (m_topBarToggle.IsVisible()) {
+            RECT tr = m_topBarToggle.ScreenRect();
+            if (PtInRect(&tr, cursor)) {
+                if (outStrictlyInsideHwnd) *outStrictlyInsideHwnd = true;
+                return true;
+            }
+            InflateRect(&tr, (int)std::round(4 * m_scale), (int)std::round(4 * m_scale));
+            if (PtInRect(&tr, cursor)) return true;
+            // Bridge gap between card right edge and detached toggle button.
+            if (m_mediaPanel.AnchorVisible() && card.right > card.left) {
+                RECT bridge{std::min(card.right, tr.left) - 4,
+                            std::min(card.top, tr.top) - 4,
+                            std::max(card.right, tr.right) + 4,
+                            std::max(card.top + (tr.bottom - tr.top), tr.bottom) + 4};
+                if (PtInRect(&bridge, cursor)) return true;
+            }
+        }
+        if (TopBarEffectivelyOpen() && !m_away) {
+            RECT topRc = PillOnScreen();
+            if (PtInRect(&topRc, cursor)) {
+                if (outStrictlyInsideHwnd) *outStrictlyInsideHwnd = true;
+                return true;
+            }
+            InflateRect(&topRc, (int)std::round(4 * m_scale), (int)std::round(4 * m_scale));
+            if (PtInRect(&topRc, cursor)) return true;
+            // Vertical bridge gap between old top bar and unified Island card.
+            if (m_mediaPanel.AnchorVisible() && card.right > card.left && topRc.right > topRc.left) {
+                RECT vgap{std::min(topRc.left, card.left) - 4,
+                          std::min(topRc.bottom, card.top) - 4,
+                          std::max(topRc.right, card.right) + 4,
+                          std::max(topRc.bottom, card.top) + 4};
+                if (vgap.bottom >= vgap.top && PtInRect(&vgap, cursor)) return true;
+            }
+        }
+        if (m_dynamicPill.IsVisible() && m_dynamicPill.IsBaseWanted()) {
+            RECT dp = m_dynamicPill.PillScreenRect();
+            if (PtInRect(&dp, cursor)) {
+                if (outStrictlyInsideHwnd) *outStrictlyInsideHwnd = true;
+                return true;
+            }
+            InflateRect(&dp, 4, 4);
+            if (PtInRect(&dp, cursor)) return true;
+        }
+        return false;
+    }
+    void UpdateUnifiedAutoCollapse(double now) {
+        if (!CollapsedPillActive() || !m_unifiedExpanded) {
+            m_unifiedAwaySince = 0.0;
+            if (m_hwnd) KillTimer(m_hwnd, kUnifiedLeaveTimerId);
+            return;
+        }
+        if (m_unifiedPinned || g_settings.islandDefaultPanelStayOpen ||
+            AnySecondaryPanelOpen() ||
+            m_bannerWanted || m_bannerTyping ||
+            GetKeyState(VK_LBUTTON) < 0 || GetKeyState(VK_RBUTTON) < 0) {
+            m_unifiedAwaySince = 0.0;
+            return;
+        }
+        // If m_mediaPanel was closed externally (e.g. Escape / outside click), sync state.
+        if (!m_mediaPanel.IsOpen() && !m_mediaPanel.AnchorVisible()) {
+            m_unifiedExpanded = false;
+            m_topBarAutoForNoti = false;
+            m_unifiedAwaySince = 0.0;
+            if (m_hwnd) KillTimer(m_hwnd, kUnifiedLeaveTimerId);
+            SyncUnifiedChrome();
+            StartAnimating();
+            return;
+        }
+        // Brief post-open grace window in Click mode so moving into the opened card never flashes closed (#1).
+        if (g_settings.islandCollapsedPillExpand == 1 && (now - m_unifiedOpenedAt) < 0.35) {
+            m_unifiedAwaySince = 0.0;
+            return;
+        }
+        POINT cursor{};
+        if (!GetCursorPos(&cursor)) return;
+        bool strictlyInside = false;
+        const bool inside = CursorInUnifiedCluster(cursor, &strictlyInside);
+        const double collapseDelay =
+            std::clamp(g_settings.islandCollapseDelay, kCollapseDelayMin, kCollapseDelayMax) / 10.0;
+        if (inside) {
+            m_unifiedAwaySince = 0.0;
+            if (strictlyInside && m_hwnd) {
+                // Cursor is safely inside a real HWND whose WM_MOUSELEAVE will wake us -> 0% idle timer overhead.
+                KillTimer(m_hwnd, kUnifiedLeaveTimerId);
+            }
+        } else if (m_unifiedAwaySince <= 0.0) {
+            m_unifiedAwaySince = now;
+            if (m_hwnd) SetTimer(m_hwnd, kUnifiedLeaveTimerId, kUnifiedLeaveTickMs, nullptr);
+            StartAnimating();
+        } else if (now - m_unifiedAwaySince >= collapseDelay) {
+            CollapseUnifiedIsland();
+        } else {
+            if (m_hwnd) SetTimer(m_hwnd, kUnifiedLeaveTimerId, kUnifiedLeaveTickMs, nullptr);
+            StartAnimating();
+        }
+    }
     int m_lastLcdBright = -1;
     double m_lastBrightExternalAt = 0.0;
     std::wstring m_lastAudioOutputId;
@@ -88149,18 +92349,27 @@ class Island final : public DropTarget::Receiver {
                               LONG* outColHalf) const {
         const RECT work = HudWorkArea();
         const bool islandShown = !m_minimized && m_visible && !m_away &&
+                                 !TopBarSuppressed() &&
                                  !m_vertical && (m_pill.right > m_pill.left);
-        const bool stackUp = islandShown && !m_bar && AtBottom();
+        const bool pillMode = CollapsedPillActive();
+        const bool pillShown =
+            !islandShown && pillMode && !m_unifiedExpanded && m_dynamicPill.IsVisible();
+        const bool stackUp = islandShown
+                                 ? (!m_bar && AtBottom())
+                                 : (pillMode && m_dynamicPill.IsAtBottom());
         const LONG workCx =
             (work.right > work.left)
                 ? ((work.left + work.right) / 2)
                 : (m_position.x +
                    (LONG)std::lround((m_pill.left + m_pill.right) * 0.5f));
-        const LONG cx =
+        LONG cx =
             islandShown
                 ? (m_position.x +
                    (LONG)std::lround((m_pill.left + m_pill.right) * 0.5f))
                 : workCx;
+        if (!islandShown && pillMode) {
+            cx = m_dynamicPill.AnchorCenterForExpanded(m_scale).x;
+        }
         const LONG colHalf = (LONG)std::lround(160 * m_scale);
         const LONG workMidY =
             (work.bottom > work.top) ? ((work.top + work.bottom) / 2) : 0;
@@ -88174,7 +92383,8 @@ class Island final : public DropTarget::Receiver {
             }
         };
 
-        // Slot 0: Island pill/bar (already includes non-placed morphed banner).
+        // Slot 0: Island pill/bar (already includes non-placed morphed banner),
+        // or the collapsed Dynamic Island pill when unified Island is collapsed.
         if (islandShown) {
             RECT islandRect = m_anchorPillScreenRect;
             if (islandRect.right <= islandRect.left ||
@@ -88190,6 +92400,8 @@ class Island final : public DropTarget::Receiver {
                     m_position.y + (LONG)std::ceil(BarShapeBottom());
             }
             pushItem(islandRect);
+        } else if (pillShown) {
+            pushItem(m_dynamicPill.RestPillScreenRect());
         }
 
         // Placed notification banner when occupying the same column.
@@ -88215,10 +92427,18 @@ class Island final : public DropTarget::Receiver {
 
         LONG edgeY;
         if (count == 0) {
-            edgeY = stackUp ? ((work.bottom > work.top ? work.bottom : 0) -
-                               (LONG)std::lround(12 * m_scale))
-                            : ((work.bottom > work.top ? work.top : 0) +
-                               (LONG)std::lround(12 * m_scale));
+            if (!islandShown && pillMode) {
+                edgeY = m_dynamicPill.AnchorCenterForExpanded(m_scale).y;
+            } else {
+                const int marginPx =
+                    UnifiedIslandMode()
+                        ? std::clamp(g_settings.islandDynamicPillMargin,
+                                     kDynamicPillMarginMin, kDynamicPillMarginMax)
+                        : 10;
+                const LONG edgeOff = (LONG)std::lround((float)marginPx * m_scale);
+                edgeY = stackUp ? ((work.bottom > work.top ? work.bottom : 0) - edgeOff)
+                                : ((work.bottom > work.top ? work.top : 0) + edgeOff);
+            }
         } else {
             edgeY = stackUp ? items[0].top : items[0].bottom;
             for (size_t i = 1; i < count; ++i) {
@@ -88230,7 +92450,7 @@ class Island final : public DropTarget::Receiver {
         *outEdgeY = edgeY;
         *outStackUp = stackUp;
         *outColHalf = colHalf;
-        return islandShown;
+        return islandShown || pillShown;
     }
 
     // Walks the user-configured vertical overlay stack (Island -> g_overlayStackOrder)
@@ -88247,16 +92467,22 @@ class Island final : public DropTarget::Receiver {
         for (int slotId : g_overlayStackOrder) {
             if (slotId == kStackSlotDashboard) {
                 const LONG targetPanelY =
-                    stackUp ? (cursorY - panelGap) : (cursorY + panelGap);
+                    islandShown
+                        ? (stackUp ? (cursorY - panelGap) : (cursorY + panelGap))
+                        : cursorY;
                 for (Panel* p : Panels()) {
                     if (!p || p->IsWindowed()) continue;
-                    if (islandShown && p->IsOpen()) {
+                    if ((islandShown || (UnifiedIslandMode() && p == &m_mediaPanel)) &&
+                        p->IsOpen()) {
+                        const bool bottomMediaVsTopBar =
+                            (p == &m_mediaPanel) && CollapsedPillActive() &&
+                            m_dynamicPill.IsAtBottom() && !stackUp;
                         const RECT pr = p->AnchorScreenRect();
                         const bool inCol =
                             (p == &m_mediaPanel) || !m_bar ||
                             (pr.right <= pr.left) ||
                             (pr.left < cx + colHalf && pr.right > cx - colHalf);
-                        if (inCol) {
+                        if (inCol && !bottomMediaVsTopBar) {
                             p->SetStackAnchorY(targetPanelY);
                         }
                     }
@@ -88270,14 +92496,16 @@ class Island final : public DropTarget::Receiver {
                     }
                 }
             } else if (slotId == kStackSlotPopup) {
-                if (m_hud.IsVisible()) {
-                    m_hud.SetStackAnchor({cx, cursorY}, stackUp, forceHudRender);
-                    if (m_hud.WantsVisible()) {
-                        const RECT hr = m_hud.VisibleScreenRect();
-                        if (hr.right > hr.left && hr.bottom > hr.top) {
-                            cursorY = stackUp ? std::min(cursorY, hr.top)
-                                              : std::max(cursorY, hr.bottom);
-                        }
+                if (m_dynamicPill.IsStandalonePopup()) {
+                    const LONG offsetY = (LONG)std::lround(
+                        std::clamp(g_settings.islandHudOffsetY, kHudOffsetYMin, kHudOffsetYMax) *
+                        m_scale);
+                    const LONG popAnchorY = cursorY + (stackUp ? -offsetY : offsetY);
+                    m_dynamicPill.SetPopupStackAnchor({cx, popAnchorY}, stackUp);
+                    const RECT hr = m_dynamicPill.PillScreenRect();
+                    if (hr.right > hr.left && hr.bottom > hr.top) {
+                        cursorY = stackUp ? std::min(cursorY, hr.top)
+                                          : std::max(cursorY, hr.bottom);
                     }
                 }
             }
@@ -88323,7 +92551,20 @@ class Island final : public DropTarget::Receiver {
         if (m_monitorHandle && GetMonitorInfoW(m_monitorHandle, &mi)) {
             return mi.rcWork;
         }
-        return {};
+        if (m_workArea.right > m_workArea.left && m_workArea.bottom > m_workArea.top) {
+            return m_workArea;
+        }
+        if (m_monitor.right > m_monitor.left && m_monitor.bottom > m_monitor.top) {
+            return m_monitor;
+        }
+        if (HMONITOR mon = CurrentMonitor(); mon && GetMonitorInfoW(mon, &mi)) {
+            return mi.rcWork;
+        }
+        if (HMONITOR pri = MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
+            pri && GetMonitorInfoW(pri, &mi)) {
+            return mi.rcWork;
+        }
+        return {0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
     }
 
     void RegisterI1Hotkeys() {
@@ -88567,13 +92808,57 @@ class Island final : public DropTarget::Receiver {
             OpenSettingsWindow();
             m_settingsWindow.GoToTab(kTabDefaultPanel);
         });
+        m_mediaPanel.SetVolumeCallbacks(
+            [this]() -> std::pair<int, bool> {
+                if (auto vol = GetVolume(nullptr)) {
+                    float lv = 0.0f;
+                    BOOL mu = FALSE;
+                    if (SUCCEEDED(vol->GetMasterVolumeLevelScalar(&lv))) {
+                        vol->GetMute(&mu);
+                        return {(int)std::lround(std::clamp(lv, 0.0f, 1.0f) * 100.0f), mu != FALSE};
+                    }
+                }
+                return {-1, false};
+            },
+            [this](int step) {
+                m_volWatcher.AdjustStep(step);
+            },
+            [this]() {
+                m_volWatcher.ToggleMute();
+            });
+        m_mediaPanel.SetTopBarToggleCallbacks(
+            [this]() { ToggleTopBarExpanded(); },
+            [this]() {
+                m_unifiedPinned = !m_unifiedPinned;
+                Wh_SetIntValue(L"unifiedIslandPinned", m_unifiedPinned ? 1 : 0);
+                if (m_unifiedPinned) {
+                    ExpandUnifiedIsland(true);
+                } else {
+                    m_unifiedAwaySince = 0.0;
+                    StartAnimating();
+                }
+            },
+            [this]() {
+                OpenSettingsWindow();
+                m_settingsWindow.GoToTab(kTabDefaultPanel);
+            },
+            [this]() { return TopBarEffectivelyOpen(); },
+            [this]() { return HasActiveNotification(); },
+            [this]() { return m_unifiedPinned; });
     }
     void OpenDefaultPanel() {
-        if (!m_main || m_bar || m_notch >= 0 || m_away || m_minimized ||
-            m_bannerWanted || !g_settings.islandDefaultPanel ||
-            m_defaultPanelDismissed || AnyPanelOpen()) {
+        const bool unified = UnifiedIslandMode();
+        if (!m_main || m_bar || m_notch >= 0 || (!unified && m_away) ||
+            !m_visible || m_minimized || m_bannerWanted ||
+            !g_settings.islandDefaultPanel || m_defaultPanelDismissed ||
+            AnyPanelOpen()) {
             return;
         }
+        if (CollapsedPillActive() && !m_unifiedExpanded && !m_unifiedPinned &&
+            !g_settings.islandDefaultPanelStayOpen) {
+            return;
+        }
+        m_mediaPanel.SetMorphToPill(CollapsedPillActive());
         m_mediaPanel.SetActiveTab(m_carouselTab, false);
         m_mediaPanel.Refresh();
         g_panelOpenQuiet = true;
@@ -88582,7 +92867,7 @@ class Island final : public DropTarget::Receiver {
         if (m_mediaPanel.IsOpen()) {
             m_defaultPanel = &m_mediaPanel;
             m_defaultPanelAuto = true;
-            if (!g_settings.islandAutoHide &&
+            if (!unified && !g_settings.islandAutoHide &&
                 !g_settings.islandDefaultPanelStayOpen) {
                 m_hoverAwaySince = 0;
                 SetTimer(m_hwnd, kHoverCloseTimerId, kHoverCloseTickMs, nullptr);
@@ -93316,6 +97601,9 @@ float ControlPanel::SettingHeight(const SettingEntry& entry,
         case SettingKind::CarouselTabs:
             return SettingNameHeight(entry, width) +
                    std::round((6 + kCarouselTabs * 44) * s);
+        case SettingKind::DynamicPillItems:
+            return SettingNameHeight(entry, width) +
+                   std::round((6 + kDynamicPillItems * 44) * s);
         case SettingKind::OverlayStack:
             return SettingNameHeight(entry, width) +
                    std::round((6 + kOverlayStackRows * 44) * s);
@@ -93544,9 +97832,9 @@ constexpr SliderText kSliderTexts[kIslandSliderCount] = {
      L" Faísca pet line height position lower higher down up edge glow "
      L"Bichinho linha altura posição descer subir borda brilho"},
     // 32 (kSliderDefaultPanelGap)
-    {L"Dashboard stack spacing", L"Espa\u00E7amento do dashboard", L" px",
-     L" Dashboard default panel distance below top anchor offset gap margin space stack pixel px "
-     L"Dashboard painel padr\u00E3o dist\u00E2ncia espa\u00E7amento pilha margem"},
+    {L"Extend Island spacing", L"Espa\u00E7amento do Extend Island", L" px",
+     L" Extend Island top bar distance below anchor offset gap margin space stack pixel px "
+     L"Extend Island barra superior dist\u00E2ncia espa\u00E7amento pilha margem"},
     // 33 (kSliderHudOffsetY)
     {L"Popup stack spacing", L"Espa\u00E7amento do popup", L" px",
      L" Popup vertical offset spacing gap height position stack pixel px "
@@ -93556,13 +97844,33 @@ constexpr SliderText kSliderTexts[kIslandSliderCount] = {
      L" Popup duration time seconds stay visible hide dismiss "
      L"Duração popup tempo segundos visível esconder"},
     // 35 (kSliderDefaultPanelSize)
-    {L"Dashboard size", L"Tamanho do dashboard", L"%",
-     L" Dashboard default panel size scale zoom bigger smaller width height "
-     L"Tamanho dashboard painel padrão escala maior menor"},
+    {L"Island size", L"Tamanho da Island", L"%",
+     L" Island size scale zoom bigger smaller width height "
+     L"Tamanho Island escala maior menor"},
     // 36 (kSliderTrackMinDuration)
     {L"Track popup min duration", L"Duração mínima do popup de música", L"",
      L" Track music audio popup min duration filter short shorts reels ads "
      L"seconds minutes Duração mínima filtro música áudio anúncios curtos"},
+    // 37 (kSliderDynamicPillSize)
+    {L"Dynamic Island size", L"Tamanho da Dynamic Island", L"%",
+     L" Dynamic Island size scale bigger smaller width height "
+     L"Tamanho Dynamic Island escala maior menor"},
+    // 38 (kSliderDynamicPillAnimSpeed)
+    {L"Dynamic Island animation speed", L"Velocidade de animação da Dynamic Island", L"%",
+     L" Dynamic Island animation speed spring fast slow smooth morph "
+     L"Velocidade animação Dynamic Island rápida lenta"},
+    // 39 (kSliderDynamicPillMargin)
+    {L"Dynamic Island edge margin", L"Margem da Dynamic Island", L" px",
+     L" Dynamic Island edge margin gap distance top bottom left right "
+     L"Margem borda distância Dynamic Island"},
+    // 40 (kSliderCollapseDelay)
+    {L"Island auto-collapse delay", L"Tempo para recolher a Island", L"",
+     L" Island Dynamic Island hover auto collapse timeout delay seconds close leave "
+     L"Tempo atraso recolher fechar automaticamente"},
+    // 41 (kSliderDynamicPillHideTimeout)
+    {L"Dynamic Island edge-hide timeout", L"Tempo para ocultar Dynamic Island na borda", L"",
+     L" Dynamic Island auto hide edge timeout seconds sleep tuck always visible "
+     L"Tempo ocultar esconder borda Dynamic Island"},
 };
 
 // A choice's name and its words for the search (see SettingName and
@@ -93660,6 +97968,26 @@ constexpr ChoiceText kChoiceTexts[] = {
     {kChoiceHudSize, L"Popup size", L"Tamanho do popup",
      L" Popup toast HUD volume brightness capslock track music size scale "
      L"Tamanho popup HUD volume brilho música"},
+    {kChoiceCollapsedPillMode, L"Default Dynamic Island display",
+     L"Exibição padrão da Dynamic Island",
+     L" Dynamic Island default display mode auto clock media weather "
+     L"system cpu ram battery timer minimal notch"},
+    {kChoiceCollapsedPillPos, L"Dynamic Island position",
+     L"Posição da Dynamic Island",
+     L" Dynamic Island position top bottom left right center place "
+     L"Posição Dynamic Island topo base esquerda direita centro"},
+    {kChoiceCollapsedPillExpand, L"Open Island from Dynamic Island",
+     L"Abrir Island pela Dynamic Island",
+     L" Dynamic Island expand hover click open trigger "
+     L"Abrir Island Dynamic Island mouse clique"},
+    {kChoiceDynamicPillDateFormat, L"Dynamic Island date format",
+     L"Formato de data da Dynamic Island",
+     L" Dynamic Island date format clock calendar weekday month numeric hidden "
+     L"Formato data relógio Dynamic Island"},
+    {kChoiceTopBarToggleStyle, L"Extend Island toggle style",
+     L"Estilo do botão do Extend Island",
+     L" Extend Island top bar collapse toggle button detached ghost icon right rail dots "
+     L"Botão recolher Extend Island fantasma direita"},
     {kChoiceQuickStripGrid, L"QuickStrip grid", L"Grade do QuickStrip",
      L" QuickStrip grid layout columns rows items count slots shortcuts "
      L"Grade colunas linhas itens"},
@@ -93778,7 +98106,10 @@ std::wstring ControlPanel::SettingName(const SettingEntry& entry,
                        ? Tr(L"Place (or drag the pill)")
                        : Tr(L"Place");
         case SettingKind::CarouselTabs:
-            return Tr(L"Dashboard tabs");
+            return Tr(L"Island tabs", L"Abas da ilha");
+        case SettingKind::DynamicPillItems:
+            return Tr(L"Dynamic Island display priority",
+                      L"Ordem de exibição da Dynamic Island");
         case SettingKind::OverlayStack:
             return Tr(L"Vertical stack order & spacing",
                       L"Ordem e espa\u00E7amento vertical");
@@ -93804,10 +98135,17 @@ std::wstring ControlPanel::SettingName(const SettingEntry& entry,
             std::wstring name =
                 std::wstring(Tr(sliderText.english, sliderText.portuguese)) +
                 L" \u00B7 ";
-            if (slider == 5 || slider == kSliderHudDuration) {
+            if (slider == 5 || slider == kSliderHudDuration ||
+                slider == kSliderCollapseDelay) {
                 WCHAR seconds[16];
                 swprintf_s(seconds, L"%.1f s", size / 10.0);
                 name += seconds;
+            } else if (slider == kSliderDynamicPillHideTimeout) {
+                if (size <= 0) {
+                    name += Tr(L"Off (Always visible)", L"Desligado (Sempre visível)");
+                } else {
+                    name += std::to_wstring(size) + L" s";
+                }
             } else if (slider == kSliderTrackMinDuration) {
                 if (size <= 0) {
                     name += Tr(L"Off", L"Desligado");
@@ -94070,9 +98408,15 @@ std::wstring ControlPanel::SettingDescription(const SettingEntry& entry,
         {SettingKind::CarouselTabs, 0,
          L"Enable or disable tabs and reorder them with the up/down arrows (at least one tab stays on)",
          L"Ative ou desative as abas e reordene com as setas (pelo menos uma aba fica ativa)"},
+        {SettingKind::DynamicPillItems, 0,
+         L"Shows the first enabled & active item from top to bottom (time follows Clock & calendar format)",
+         L"Mostra o primeiro item ativo de cima para baixo (hora segue o formato de Relógio e calendário)"},
+        {SettingKind::Pref, (int)IslandPref::DynamicPillFullscreen,
+         L"Keeps Dynamic Island and Island visible over borderless fullscreen apps and games",
+         L"Mantém Dynamic Island e Island visíveis sobre apps e jogos em tela cheia sem bordas"},
         {SettingKind::OverlayStack, 0,
-         L"Reorder vertical overlay items (Dashboard / Popups) with the arrows and set each item's spacing (Island stays anchored to the screen edge)",
-         L"Reordene os itens verticais (Dashboard / Popups) com as setas e ajuste o espa\u00E7amento de cada item (a ilha fica ancorada na borda)"},
+         L"Reorder vertical overlay items (Island / Popups) with the arrows and set each item's spacing (Extend Island stays anchored to the screen edge)",
+         L"Reordene os itens verticais (Island / Popups) com as setas e ajuste o espa\u00E7amento de cada item"},
         {SettingKind::LyricsApps, 0,
          L"The apps seen playing; a click turns one's lyrics off, and "
          L"nothing of its songs is sent to lrclib.net",
@@ -94695,11 +99039,11 @@ std::wstring ControlPanel::SettingDescription(const SettingEntry& entry,
          L"O quanto ela fica longe da borda da tela com a ilha escondida, "
          L"para ela e o brilho caberem na tela"},
         {SettingKind::Size, kSliderDefaultPanelGap,
-         L"Space (px) between the item above and the dashboard / open panel in the vertical stack",
-         L"Espa\u00E7o (px) entre o item acima e o dashboard / painel aberto na pilha vertical"},
+         L"Space (px) between Extend Island and Island in the vertical stack",
+         L"Espa\u00E7o (px) entre Extend Island e Island na pilha vertical"},
         {SettingKind::Size, kSliderDefaultPanelSize,
-         L"Scales the dashboard panel and its tabs smaller or larger",
-         L"Aumenta ou diminui o tamanho do dashboard e das suas abas"},
+         L"Scales Island and its tabs smaller or larger",
+         L"Aumenta ou diminui o tamanho da Island e das suas abas"},
         {SettingKind::Size, kSliderHudOffsetY,
          L"Space (px) between the item above and floating popups in the vertical stack",
          L"Espa\u00E7o (px) entre o item acima e os popups flutuantes na pilha vertical"},
@@ -94711,6 +99055,21 @@ std::wstring ControlPanel::SettingDescription(const SettingEntry& entry,
          L"(default 1m 30s; filters out ads, Shorts, Reels, and clips; 0 = Off)",
          L"Mostra o popup ao trocar de faixa apenas para áudios/vídeos com "
          L"pelo menos esta duração (padrão 1m 30s; filtra anúncios e vídeos curtos)"},
+        {SettingKind::Size, kSliderDynamicPillSize,
+         L"Scales Dynamic Island and its morphed popups smaller or larger",
+         L"Aumenta ou diminui o tamanho da Dynamic Island"},
+        {SettingKind::Size, kSliderDynamicPillAnimSpeed,
+         L"Controls how fast Dynamic Island expands, collapses, and morphs (100% = normal)",
+         L"Controla a velocidade das animações de abrir, recolher e transformar da Dynamic Island"},
+        {SettingKind::Size, kSliderDynamicPillMargin,
+         L"Distance (px) between Dynamic Island and the screen edge",
+         L"Distância (px) entre a Dynamic Island e a borda da tela"},
+        {SettingKind::Size, kSliderCollapseDelay,
+         L"Wait time after the mouse leaves Island before collapsing back into Dynamic Island",
+         L"Tempo de espera após o mouse sair da Island antes de recolher para a Dynamic Island"},
+        {SettingKind::Size, kSliderDynamicPillHideTimeout,
+         L"Tucks Dynamic Island into the screen edge after this many seconds of inactivity (0 = always visible); hover the edge to open Island directly, wakes on notifications or popups",
+         L"Oculta a Dynamic Island na borda da tela após este tempo sem atividade (0 = sempre visível); passe o mouse na borda para abrir a Island, acorda com notificações ou popups"},
         {SettingKind::PetSounds, 0,
          L"A card for each event: its switch, where its sound comes from "
          L"and a play button. The three icons: the island's own sound, the "
@@ -95494,22 +99853,26 @@ std::wstring ControlPanel::SettingDescription(const SettingEntry& entry,
          L"Shows a floating HUD pill when Caps Lock is turned on or off",
          L"Mostra um HUD quando o Caps Lock é ligado ou desligado"},
         {SettingKind::Pref, (int)IslandPref::DefaultPanel,
-         L"Automatically expands the dashboard (Media, Transfers, Hardware, "
-         L"File Tray, etc.) below the pill when opened",
-         L"Expande automaticamente o dashboard sob a pílula ao abrir"},
+         L"Shows Island (Media, Transfers, Hardware, File Tray, "
+         L"Clipboard, Bluetooth, QuickStrip)",
+         L"Mostra a Island (Mídia, Transferências, Hardware, "
+         L"Arquivos, Área de transferência, Bluetooth, QuickStrip)"},
         {SettingKind::Pref, (int)IslandPref::DefaultPanelStayOpen,
-         L"Keeps the dashboard visible whenever the top pill is open instead "
-         L"of auto-hiding when idle or clicking outside",
-         L"Mantém o dashboard visível sempre que a pílula superior estiver "
-         L"aberta, sem esconder sozinho"},
+         L"Keeps Island always open instead of auto-collapsing into Dynamic Island",
+         L"Mantém a Island sempre aberta sem recolher para a Dynamic Island"},
+        {SettingKind::Pref, (int)IslandPref::CollapsedPill,
+         L"Collapses Island into an Apple-style Dynamic Island pill when idle "
+         L"(also hosts unified popups and notifications)",
+         L"Recolhe a Island em uma Dynamic Island estilo Apple quando ociosa "
+         L"(também exibe popups e notificações)"},
         {SettingKind::Pref, (int)IslandPref::SurfaceShadow,
          L"Applies the soft elevated drop shadow and 3D depth/sheen to the "
-         L"island pill and dashboard; turn off for a clean flat surface",
-         L"Aplica sombra elevada e profundidade 3D na pílula e no dashboard; "
-         L"desligue para um visual plano"},
+         L"Island; turn off for a clean flat surface",
+         L"Aplica sombra elevada e profundidade 3D na ilha; desligue para um "
+         L"visual plano"},
         {SettingKind::Pref, (int)IslandPref::Carousel,
-         L"Shows pagination dots at the bottom of dashboard panels and lets "
-         L"you switch tabs with the mouse wheel or clicks",
+         L"Shows pagination dots on the Island and lets you switch tabs with "
+         L"the mouse wheel or clicks",
          L"Mostra pontos de paginação e alterna abas com a roda"},
         {SettingKind::Pref, (int)IslandPref::TrackHud,
          L"Shows a compact 44px floating HUD pill when the song changes",
@@ -95568,6 +99931,21 @@ std::wstring ControlPanel::SettingDescription(const SettingEntry& entry,
         {SettingKind::Choice, kChoiceHudSize,
          L"Size of floating Dynamic Island popups (Volume, Brightness, Music, CapsLock, system events)",
          L"Tamanho dos popups flutuantes (Volume, Brilho, Música, CapsLock, eventos do sistema)"},
+        {SettingKind::Choice, kChoiceCollapsedPillMode,
+         L"Choose what Dynamic Island shows by default (Auto mimics Apple Dynamic Island Live Activities)",
+         L"Escolha o que a Dynamic Island mostra por padrão (Automático segue o Dynamic Island da Apple)"},
+        {SettingKind::Choice, kChoiceCollapsedPillPos,
+         L"Choose where on the screen Dynamic Island appears",
+         L"Escolha onde na tela a Dynamic Island aparece"},
+        {SettingKind::Choice, kChoiceCollapsedPillExpand,
+         L"Choose whether hovering or clicking Dynamic Island opens Island",
+         L"Escolha se passar o mouse ou clicar na Dynamic Island abre a Island"},
+        {SettingKind::Choice, kChoiceDynamicPillDateFormat,
+         L"Choose how the date appears beside the clock on Dynamic Island (time follows Clock and calendar)",
+         L"Escolha o formato da data ao lado do relógio na Dynamic Island"},
+        {SettingKind::Choice, kChoiceTopBarToggleStyle,
+         L"Choose where the button to toggle Extend Island is placed (detached button, top-right ghost icon, or right rail)",
+         L"Escolha onde fica o botão do Extend Island (botão externo, ícone discreto no topo direito ou trilho lateral)"},
         {SettingKind::Choice, kChoiceQuickStripGrid,
          L"Choose how many columns and rows QuickStrip shows per page",
          L"Escolha quantas colunas e linhas o QuickStrip exibe por página"},
@@ -96315,8 +100693,8 @@ PCWSTR SettingSectionTitle(int section, bool english) {
          L"Avisos (as notificações na pílula)"},
         {L"Popups (Music, Volume, Brightness, CapsLock & Events)",
          L"Popups (Música, Volume, Brilho, CapsLock e Eventos)"},
-        {L"Dashboard (size, tabs & order)",
-         L"Dashboard (tamanho, abas e ordem)"},
+        {L"Island (Dynamic Island, Extend Island, size & tabs)",
+         L"Island (Dynamic Island, Extend Island, tamanho e abas)"},
         {L"Faísca, the island's pet", L"Faísca, o bichinho da ilha"},
         {L"Monitors", L"Monitores"},
         {L"Dock", L"Dock"},
@@ -96347,7 +100725,7 @@ PCWSTR SettingTabTitle(int tab) {
         {L"Notifications", L"Notificações"},
         {L"Banners", L"Avisos"},
         {L"Popups", L"Popups"},
-        {L"Dashboard", L"Dashboard"},
+        {L"Island", L"Ilha"},
         {L"Faísca", L"Faísca"},
         {L"Monitors", L"Monitores"},
         {L"Dock", L"Dock"},
@@ -96472,6 +100850,11 @@ std::wstring ControlPanel::SettingText(const SettingEntry& entry) const {
                     L"transfers hardware file tray clipboard bluetooth "
                     L"quickstrip launcher routine actions "
                     L"Dashboard painel padrao abas ordem";
+            break;
+        case SettingKind::DynamicPillItems:
+            text += L" Dynamic Island pill display priority order reorder privacy "
+                    L"timer transfer media clock date battery weather system cpu ram "
+                    L"Ordem prioridade exibicao pilula dinamica";
             break;
         case SettingKind::OverlayStack:
             text += L" Vertical stack order reorder spacing gap space edge "
@@ -97498,16 +101881,43 @@ void ControlPanel::LayoutSettings() {
             {(int)SettingKind::Pref, (int)IslandPref::NoticeDesktop,
              kSectionPopups},
             {(int)SettingKind::Label, 0, kSectionDefaultPanel},
+            // Island & Extend Island core
             {(int)SettingKind::Pref, (int)IslandPref::DefaultPanel,
-             kSectionDefaultPanel},
-            {(int)SettingKind::Pref, (int)IslandPref::DefaultPanelStayOpen,
-             kSectionDefaultPanel},
-            {(int)SettingKind::Pref, (int)IslandPref::SurfaceShadow,
              kSectionDefaultPanel},
             {(int)SettingKind::Size, kSliderDefaultPanelSize,
              kSectionDefaultPanel},
+            {(int)SettingKind::Pref, (int)IslandPref::SurfaceShadow,
+             kSectionDefaultPanel},
+            {(int)SettingKind::Choice, kChoiceTopBarToggleStyle,
+             kSectionDefaultPanel},
             {(int)SettingKind::Size, kSliderDefaultPanelGap,
              kSectionDefaultPanel},
+            // Dynamic Island (appearance & show/hide/collapse lifecycle)
+            {(int)SettingKind::Pref, (int)IslandPref::CollapsedPill,
+             kSectionDefaultPanel},
+            {(int)SettingKind::DynamicPillItems, 0,
+             kSectionDefaultPanel},
+            {(int)SettingKind::Choice, kChoiceDynamicPillDateFormat,
+             kSectionDefaultPanel},
+            {(int)SettingKind::Choice, kChoiceCollapsedPillPos,
+             kSectionDefaultPanel},
+            {(int)SettingKind::Size, kSliderDynamicPillMargin,
+             kSectionDefaultPanel},
+            {(int)SettingKind::Size, kSliderDynamicPillSize,
+             kSectionDefaultPanel},
+            {(int)SettingKind::Size, kSliderDynamicPillAnimSpeed,
+             kSectionDefaultPanel},
+            {(int)SettingKind::Choice, kChoiceCollapsedPillExpand,
+             kSectionDefaultPanel},
+            {(int)SettingKind::Size, kSliderCollapseDelay,
+             kSectionDefaultPanel},
+            {(int)SettingKind::Size, kSliderDynamicPillHideTimeout,
+             kSectionDefaultPanel},
+            {(int)SettingKind::Pref, (int)IslandPref::DynamicPillFullscreen,
+             kSectionDefaultPanel},
+            {(int)SettingKind::Pref, (int)IslandPref::DefaultPanelStayOpen,
+             kSectionDefaultPanel},
+            // Island tabs & QuickStrip
             {(int)SettingKind::Pref, (int)IslandPref::Carousel,
              kSectionDefaultPanel},
             {(int)SettingKind::QuickStripGrid, 0, kSectionDefaultPanel},
@@ -97558,6 +101968,7 @@ void ControlPanel::PlaceSettingParts(SettingEntry& entry,
                        entry.kind == SettingKind::LyricsApps ||
                        entry.kind == SettingKind::NotifyRules ||
                        entry.kind == SettingKind::CarouselTabs ||
+                       entry.kind == SettingKind::DynamicPillItems ||
                        entry.kind == SettingKind::OverlayStack ||
                        entry.kind == SettingKind::PetSounds ||
                        entry.kind == SettingKind::Icons;
@@ -97709,6 +102120,37 @@ void ControlPanel::PlaceSettingParts(SettingEntry& entry,
                                      down.left - btnGap,
                                      down.bottom};
                 m_carouselTabRows[i] = {card, up, down, toggle};
+            }
+            break;
+        }
+        case SettingKind::DynamicPillItems: {
+            EnsureDynamicPillItemsLoaded();
+            const float rowH = std::round(38 * s);
+            const float gap = std::round(6 * s);
+            const float left = rect.left + std::round(4 * s);
+            const float right = rect.right - std::round(4 * s);
+            const float inset = std::round(10 * s);
+            const float switchW = std::round(36 * s);
+            const float switchH = std::round(20 * s);
+            const float btnSz = std::round(24 * s);
+            const float btnGap = std::round(4 * s);
+            for (int i = 0; i < kDynamicPillItems; ++i) {
+                const float top = controlTop + (rowH + gap) * (float)i;
+                const D2D1_RECT_F card{left, top, right, top + rowH};
+                const float mid = std::round((card.top + card.bottom) * 0.5f);
+                const D2D1_RECT_F toggle{card.right - inset - switchW,
+                                         std::round(mid - switchH * 0.5f),
+                                         card.right - inset,
+                                         std::round(mid - switchH * 0.5f) + switchH};
+                const D2D1_RECT_F down{toggle.left - inset - btnSz,
+                                       std::round(mid - btnSz * 0.5f),
+                                       toggle.left - inset,
+                                       std::round(mid - btnSz * 0.5f) + btnSz};
+                const D2D1_RECT_F up{down.left - btnGap - btnSz,
+                                     down.top,
+                                     down.left - btnGap,
+                                     down.bottom};
+                m_dpItemRows[i] = {card, up, down, toggle};
             }
             break;
         }
@@ -98220,6 +102662,37 @@ void ControlPanel::LayoutSettingsWindow() {
             g_settings.islandPetReactAll &&
             PetReactionPref((IslandPref)entry.value)) {
             entry.shown = false;
+        }
+        // Streamline show/hide/collapse rows: hide legacy minimized-line &
+        // duplicate fullscreen rules when Dynamic Island manages hide/collapse.
+        {
+            const bool unifiedOn = !g_settings.islandBar &&
+                                   NotchCountWanted() == 0 &&
+                                   g_settings.islandDefaultPanel;
+            const bool dynamicOn = unifiedOn && g_settings.islandCollapsedPill;
+            if (entry.section == kSectionHide && unifiedOn) {
+                if (dynamicOn) {
+                    const bool keepShortcut =
+                        entry.kind == SettingKind::Shortcut ||
+                        (entry.kind == SettingKind::Pref &&
+                         (entry.value == (int)IslandPref::MinimizeKey ||
+                          entry.value == (int)IslandPref::ClickThroughKey));
+                    if (!keepShortcut) {
+                        entry.shown = false;
+                    }
+                } else if (entry.kind == SettingKind::Pref &&
+                           (entry.value == (int)IslandPref::BarAutoHide ||
+                            entry.value == (int)IslandPref::MinimizeButton ||
+                            entry.value == (int)IslandPref::ArrowPins)) {
+                    entry.shown = false;
+                }
+            }
+            if (entry.section == kSectionDefaultPanel &&
+                entry.kind == SettingKind::Pref &&
+                entry.value == (int)IslandPref::DefaultPanelStayOpen &&
+                !g_settings.islandCollapsedPill) {
+                entry.shown = false;
+            }
         }
         sectionShown[entry.section] |= entry.shown;
     }
@@ -98775,6 +103248,21 @@ ControlPanel::Hit ControlPanel::HitTest(POINT pt) const {
                         if (PointInRect(list, r.toggle) ||
                             PointInRect(list, r.card)) {
                             return {Part::CarouselTabToggle, i};
+                        }
+                    }
+                    break;
+                case SettingKind::DynamicPillItems:
+                    for (int i = 0; i < kDynamicPillItems; ++i) {
+                        const auto& r = m_dpItemRows[i];
+                        if (PointInRect(list, r.up)) {
+                            return {Part::DpItemUp, i};
+                        }
+                        if (PointInRect(list, r.down)) {
+                            return {Part::DpItemDown, i};
+                        }
+                        if (PointInRect(list, r.toggle) ||
+                            PointInRect(list, r.card)) {
+                            return {Part::DpItemToggle, i};
                         }
                     }
                     break;
@@ -100412,6 +104900,16 @@ constexpr IslandSlider kIslandSliders[kIslandSliderCount] = {
     {kDefaultPanelSizeMin, kDefaultPanelSizeMax, kDefaultPanelSizeDefault,
      kDefaultPanelSizeStep},
     {kTrackMinDurMin, kTrackMinDurMax, kTrackMinDurDefault, kTrackMinDurStep},
+    {kDynamicPillSizeMin, kDynamicPillSizeMax, kDynamicPillSizeDefault,
+     kDynamicPillSizeStep},
+    {kDynamicPillAnimSpeedMin, kDynamicPillAnimSpeedMax,
+     kDynamicPillAnimSpeedDefault, kDynamicPillAnimSpeedStep},
+    {kDynamicPillMarginMin, kDynamicPillMarginMax, kDynamicPillMarginDefault,
+     kDynamicPillMarginStep},
+    {kCollapseDelayMin, kCollapseDelayMax, kCollapseDelayDefault,
+     kCollapseDelayStep},
+    {kDynamicPillHideTimeoutMin, kDynamicPillHideTimeoutMax,
+     kDynamicPillHideTimeoutDefault, kDynamicPillHideTimeoutStep},
 };
 
 // The apps with a place of their own, and the open ones to add.
@@ -100675,6 +105173,11 @@ constexpr PrefSlider kPrefSliders[] = {
     {kSliderHudDuration, IslandPref::HudDuration, false},
     {kSliderDefaultPanelSize, IslandPref::DefaultPanelSize, false},
     {kSliderTrackMinDuration, IslandPref::TrackMinDuration, false},
+    {kSliderDynamicPillSize, IslandPref::DynamicPillSize, false},
+    {kSliderDynamicPillAnimSpeed, IslandPref::DynamicPillAnimSpeed, false},
+    {kSliderDynamicPillMargin, IslandPref::DynamicPillMargin, false},
+    {kSliderCollapseDelay, IslandPref::CollapseDelay, false},
+    {kSliderDynamicPillHideTimeout, IslandPref::DynamicPillHideTimeout, false},
 };
 
 // The island's own options: its style, its colors, and what it shows.
@@ -100704,6 +105207,13 @@ void SetIslandSlider(int slider, int value, bool keep) {
         } else if (slider == kSliderHudOffsetY && g_island &&
                    !g_applyingProfile) {
             ForEachIsland(&Island::RefreshHudPosition);
+        } else if ((slider == kSliderDynamicPillSize ||
+                    slider == kSliderDynamicPillAnimSpeed ||
+                    slider == kSliderDynamicPillMargin ||
+                    slider == kSliderCollapseDelay ||
+                    slider == kSliderDynamicPillHideTimeout) &&
+                   g_island && !g_applyingProfile) {
+            ForEachIsland(&Island::OnCollapsedPillSettingChanged);
         }
         return;
     }
@@ -101601,6 +106111,20 @@ std::wstring ControlPanel::DisabledReason(int index) {
                                    IslandPref::MediaTitle);
             case kChoiceFillStyle:
                 return Tr(L"Needs a fill on (downloads or charging)");
+            case kChoiceCollapsedPillMode:
+            case kChoiceCollapsedPillPos:
+            case kChoiceDynamicPillDateFormat:
+                return !g_settings.islandDefaultPanel
+                           ? needs(IslandPref::DefaultPanel)
+                           : needs(IslandPref::CollapsedPill);
+            case kChoiceCollapsedPillExpand:
+                return !g_settings.islandDefaultPanel
+                           ? needs(IslandPref::DefaultPanel)
+                       : !g_settings.islandCollapsedPill
+                           ? needs(IslandPref::CollapsedPill)
+                           : offWhile(IslandPref::DefaultPanelStayOpen);
+            case kChoiceTopBarToggleStyle:
+                return needs(IslandPref::DefaultPanel);
             default:
                 return {};
         }
@@ -101650,6 +106174,22 @@ std::wstring ControlPanel::DisabledReason(int index) {
             case kSliderTrackMinDuration:
                 return needsEither(IslandPref::TrackHud,
                                    IslandPref::SongNotice);
+            case kSliderDefaultPanelSize:
+            case kSliderDefaultPanelGap:
+                return needs(IslandPref::DefaultPanel);
+            case kSliderDynamicPillSize:
+            case kSliderDynamicPillAnimSpeed:
+            case kSliderDynamicPillMargin:
+                return !g_settings.islandDefaultPanel
+                           ? needs(IslandPref::DefaultPanel)
+                           : needs(IslandPref::CollapsedPill);
+            case kSliderCollapseDelay:
+            case kSliderDynamicPillHideTimeout:
+                return !g_settings.islandDefaultPanel
+                           ? needs(IslandPref::DefaultPanel)
+                       : !g_settings.islandCollapsedPill
+                           ? needs(IslandPref::CollapsedPill)
+                           : offWhile(IslandPref::DefaultPanelStayOpen);
             case kSliderViceSpeed:
                 return ViceThemeOn() ? needs(IslandPref::ViceFlow)
                                      : Tr(L"Only for the Neon theme");
@@ -101673,6 +106213,11 @@ std::wstring ControlPanel::DisabledReason(int index) {
         return needs((IslandPref)need);
     }
     switch ((IslandPref)index) {
+        case IslandPref::DynamicPillFullscreen:
+        case IslandPref::DefaultPanelStayOpen:
+            return !g_settings.islandDefaultPanel
+                       ? needs(IslandPref::DefaultPanel)
+                       : needs(IslandPref::CollapsedPill);
         case IslandPref::BatteryInside:
             return !GetIslandPref(IslandPref::Battery)
                        ? needs(IslandPref::Battery)
@@ -101902,6 +106447,20 @@ ControlPanel::SettingTarget ControlPanel::DisabledTarget(int index) {
                 return pref(IslandPref::DownloadFill);
             case kChoiceMediaStyle:
                 return pref(IslandPref::Media);
+            case kChoiceCollapsedPillMode:
+            case kChoiceCollapsedPillPos:
+            case kChoiceDynamicPillDateFormat:
+                return !g_settings.islandDefaultPanel
+                           ? pref(IslandPref::DefaultPanel)
+                           : pref(IslandPref::CollapsedPill);
+            case kChoiceCollapsedPillExpand:
+                return !g_settings.islandDefaultPanel
+                           ? pref(IslandPref::DefaultPanel)
+                       : !g_settings.islandCollapsedPill
+                           ? pref(IslandPref::CollapsedPill)
+                           : pref(IslandPref::DefaultPanelStayOpen);
+            case kChoiceTopBarToggleStyle:
+                return pref(IslandPref::DefaultPanel);
             default:
                 return none;
         }
@@ -101944,6 +106503,22 @@ ControlPanel::SettingTarget ControlPanel::DisabledTarget(int index) {
                                                  : IslandPref::Pet);
             case kSliderTrackMinDuration:
                 return pref(IslandPref::TrackHud);
+            case kSliderDefaultPanelSize:
+            case kSliderDefaultPanelGap:
+                return pref(IslandPref::DefaultPanel);
+            case kSliderDynamicPillSize:
+            case kSliderDynamicPillAnimSpeed:
+            case kSliderDynamicPillMargin:
+                return !g_settings.islandDefaultPanel
+                           ? pref(IslandPref::DefaultPanel)
+                           : pref(IslandPref::CollapsedPill);
+            case kSliderCollapseDelay:
+            case kSliderDynamicPillHideTimeout:
+                return !g_settings.islandDefaultPanel
+                           ? pref(IslandPref::DefaultPanel)
+                       : !g_settings.islandCollapsedPill
+                           ? pref(IslandPref::CollapsedPill)
+                           : pref(IslandPref::DefaultPanelStayOpen);
             case kSliderViceSpeed:
                 return ViceThemeOn() ? pref(IslandPref::ViceFlow)
                                      : SettingTarget{SettingKind::Theme, 0};
@@ -101962,6 +106537,11 @@ ControlPanel::SettingTarget ControlPanel::DisabledTarget(int index) {
         return pref((IslandPref)need);
     }
     switch ((IslandPref)index) {
+        case IslandPref::DynamicPillFullscreen:
+        case IslandPref::DefaultPanelStayOpen:
+            return !g_settings.islandDefaultPanel
+                       ? pref(IslandPref::DefaultPanel)
+                       : pref(IslandPref::CollapsedPill);
         case IslandPref::FollowMouse:
             return GetIslandPref(IslandPref::AllMonitors)
                        ? SettingTarget{SettingKind::Monitors, 0}
@@ -103896,6 +108476,11 @@ void ControlPanel::DrawSettingEntry(ID2D1RenderTarget* target,
                                               id == kChoiceBannerWidth ||
                                               id == kChoiceHudSize
                                         ? 0xE8E9
+                                    : id == kChoiceCollapsedPillMode   ? 0xE7F4
+                                    : id == kChoiceCollapsedPillPos    ? 0xE81E
+                                    : id == kChoiceCollapsedPillExpand ? 0xE962
+                                    : id == kChoiceDynamicPillDateFormat ? 0xE787
+                                    : id == kChoiceTopBarToggleStyle   ? 0xE70D
                                     : id == kChoiceQuickStripGrid ? 0xF0E2
                                     : id == kChoiceBannerCorners ? 0xE71A
                                     : id == kChoiceBannerPlace  ? 0xE81E
@@ -104261,6 +108846,74 @@ void ControlPanel::DrawSettingEntry(ID2D1RenderTarget* target,
                                   (r.toggle.bottom - r.toggle.top) * 0.5f,
                                   brush, 1.0f);
                 }
+                if (layer) {
+                    target->PopLayer();
+                }
+            }
+            break;
+        }
+        case SettingKind::DynamicPillItems: {
+            EnsureDynamicPillItemsLoaded();
+            const bool dpDisabled = !g_settings.islandCollapsedPill;
+            const float op = dpDisabled ? 0.45f : 1.0f;
+            label(entry.rect, 0xE7F4, entry.rect.right, Fg(0.95f * op));
+            const bool english = IslandTextLanguage() == TextLanguage::English;
+            for (int i = 0; i < kDynamicPillItems; ++i) {
+                const int itemId = g_dpItemOrder[i];
+                const bool isOn = IsDynamicPillItemEnabled(itemId);
+                const auto& r = m_dpItemRows[i];
+                const bool rowHov = !dpDisabled &&
+                                    m_hover.part == Part::DpItemToggle &&
+                                    m_hover.index == i;
+                const bool upHov = !dpDisabled && i > 0 &&
+                                   m_hover.part == Part::DpItemUp &&
+                                   m_hover.index == i;
+                const bool dnHov = !dpDisabled && i < kDynamicPillItems - 1 &&
+                                   m_hover.part == Part::DpItemDown &&
+                                   m_hover.index == i;
+                const float lit = Hover(HoverKey(4175, itemId), rowHov);
+                const float on = Hover(HoverKey(4176, itemId), isOn,
+                                       isOn ? 1.0f : 0.0f);
+                const winrt::com_ptr<ID2D1Layer> layer =
+                    PushSwitchCard(target, brush, r.card, op, lit, on);
+                const float inset = std::round(10 * s);
+                const float mid = std::round((r.card.top + r.card.bottom) * 0.5f);
+                wchar_t numBuf[8];
+                swprintf_s(numBuf, L"%d", i + 1);
+                const D2D1_RECT_F numR{r.card.left + inset, r.card.top,
+                                       r.card.left + inset + std::round(16 * s),
+                                       r.card.bottom};
+                brush->SetColor(Fg(isOn ? 0.55f : 0.30f));
+                target->DrawText(numBuf, (UINT32)wcslen(numBuf),
+                                 m_smallFormat.get(), numR, brush);
+                const float icoSz = std::round(22 * s);
+                const D2D1_RECT_F icoR{numR.right + std::round(4 * s),
+                                       mid - icoSz * 0.5f,
+                                       numR.right + std::round(4 * s) + icoSz,
+                                       mid + icoSz * 0.5f};
+                const WCHAR g = DynamicPillItemGlyph(itemId);
+                brush->SetColor(Fg(0.45f + 0.50f * on));
+                DrawGlyph(target, &g, 1, m_smallIconFormat.get(), icoR, brush);
+                const float textL = icoR.right + std::round(8 * s);
+                const float textR = r.up.left - std::round(8 * s);
+                brush->SetColor(Fg(0.55f + 0.40f * on));
+                DrawMarquee(target, brush, DynamicPillItemName(itemId, english),
+                            m_subtitleFormat.get(),
+                            {textL, r.card.top, textR, r.card.bottom}, false);
+                auto drawArrowBtn = [&](const D2D1_RECT_F& box, WCHAR glyph,
+                                        bool canMove, bool hov) {
+                    const float br = std::round(6 * s);
+                    if (canMove) {
+                        brush->SetColor(Fg(hov ? 0.18f : 0.08f));
+                        GlassFill(target, {box, br, br}, brush);
+                    }
+                    brush->SetColor(Fg(canMove ? (hov ? 0.96f : 0.72f) : 0.22f));
+                    DrawGlyph(target, &glyph, 1, m_smallIconFormat.get(), box,
+                              brush);
+                };
+                drawArrowBtn(r.up, 0xE70E, i > 0, upHov);
+                drawArrowBtn(r.down, 0xE70D, i < kDynamicPillItems - 1, dnHov);
+                DrawToggle(target, brush, r.toggle, on);
                 if (layer) {
                     target->PopLayer();
                 }
@@ -104655,6 +109308,11 @@ void ControlPanel::DrawSettingEntry(ID2D1RenderTarget* target,
                       : slider == kSliderHudOffsetY ? 0xE74A
                       : slider == kSliderHudDuration ? 0xE916
                       : slider == kSliderTrackMinDuration ? 0xE71C
+                      : slider == kSliderDynamicPillSize ? 0xE8A3
+                      : slider == kSliderDynamicPillAnimSpeed ? 0xE916
+                      : slider == kSliderDynamicPillMargin ? 0xE9A6
+                      : slider == kSliderCollapseDelay ? 0xE916
+                      : slider == kSliderDynamicPillHideTimeout ? 0xE7B3
                       : slider == kSliderViceSpeed ? 0xE916
                       : slider == kSliderViceStrength ? 0xE706
                       : slider == kSliderMediaButtons ? 0xE768
@@ -106901,6 +111559,11 @@ void ControlPanel::PickChoice(int id, int index) {
         {kChoiceBannerCorners, IslandPref::BannerCorners},
         {kChoiceBannerPlace, IslandPref::BannerPlace},
         {kChoiceHudSize, IslandPref::HudSize},
+        {kChoiceCollapsedPillMode, IslandPref::CollapsedPillMode},
+        {kChoiceCollapsedPillPos, IslandPref::CollapsedPillPos},
+        {kChoiceCollapsedPillExpand, IslandPref::CollapsedPillExpand},
+        {kChoiceDynamicPillDateFormat, IslandPref::DynamicPillDateFormat},
+        {kChoiceTopBarToggleStyle, IslandPref::TopBarToggleStyle},
         {kChoiceQuickStripGrid, IslandPref::QuickStripGrid},
         {kChoiceFillStyle, IslandPref::FillStyle},
         {kChoiceLyricsSize, IslandPref::LyricsSize},
@@ -107902,6 +112565,26 @@ bool ControlPanel::OnMouseUp(POINT pt) {
             return true;
         case Part::CarouselTabDown:
             if (MoveCarouselTab(hit.index, +1)) {
+                Render();
+            }
+            return true;
+        case Part::DpItemToggle:
+            if (g_settings.islandCollapsedPill &&
+                hit.index >= 0 && hit.index < kDynamicPillItems) {
+                if (ToggleDynamicPillItem(g_dpItemOrder[hit.index])) {
+                    Render();
+                }
+            }
+            return true;
+        case Part::DpItemUp:
+            if (g_settings.islandCollapsedPill &&
+                MoveDynamicPillItem(hit.index, -1)) {
+                Render();
+            }
+            return true;
+        case Part::DpItemDown:
+            if (g_settings.islandCollapsedPill &&
+                MoveDynamicPillItem(hit.index, +1)) {
                 Render();
             }
             return true;
@@ -113535,6 +118218,29 @@ constexpr PrefField kPrefFields[] = {
     {IslandPref::NotifyClickList, &IslandSettings::islandNotifyClickList, 0},
     {IslandPref::MissedList, &IslandSettings::islandMissedList, 0},
     {IslandPref::MediaCoverWheel, &IslandSettings::islandMediaCoverWheel, 1},
+    {IslandPref::CollapsedPill, &IslandSettings::islandCollapsedPill, 1},
+    {IslandPref::CollapsedPillMode, &IslandSettings::islandCollapsedPillMode,
+     0, 7, 0},
+    {IslandPref::CollapsedPillPos, &IslandSettings::islandCollapsedPillPos,
+     0, 5, 0},
+    {IslandPref::CollapsedPillExpand, &IslandSettings::islandCollapsedPillExpand,
+     0, 1, 0},
+    {IslandPref::DynamicPillSize, &IslandSettings::islandDynamicPillSize,
+     kDynamicPillSizeDefault, kDynamicPillSizeMax, kDynamicPillSizeMin},
+    {IslandPref::DynamicPillAnimSpeed, &IslandSettings::islandDynamicPillAnimSpeed,
+     kDynamicPillAnimSpeedDefault, kDynamicPillAnimSpeedMax, kDynamicPillAnimSpeedMin},
+    {IslandPref::DynamicPillMargin, &IslandSettings::islandDynamicPillMargin,
+     kDynamicPillMarginDefault, kDynamicPillMarginMax, kDynamicPillMarginMin},
+    {IslandPref::CollapseDelay, &IslandSettings::islandCollapseDelay,
+     kCollapseDelayDefault, kCollapseDelayMax, kCollapseDelayMin},
+    {IslandPref::DynamicPillDateFormat, &IslandSettings::islandDynamicPillDateFormat,
+     0, 4, 0},
+    {IslandPref::DynamicPillFullscreen, &IslandSettings::islandDynamicPillFullscreen,
+     0},
+    {IslandPref::TopBarToggleStyle, &IslandSettings::islandTopBarToggleStyle,
+     0, 2, 0},
+    {IslandPref::DynamicPillHideTimeout, &IslandSettings::islandDynamicPillHideTimeout,
+     kDynamicPillHideTimeoutDefault, kDynamicPillHideTimeoutMax, kDynamicPillHideTimeoutMin},
 };
 static_assert(std::size(kPrefFields) ==
               sizeof(kIslandPrefs) / sizeof(kIslandPrefs[0]));
@@ -113923,6 +118629,23 @@ void SetIslandPref(IslandPref pref, int value) {
                 ForEachIsland(&Island::OnDefaultPanelStayOpenChanged);
             }
             break;
+        case IslandPref::CollapsedPill:
+        case IslandPref::CollapsedPillMode:
+        case IslandPref::CollapsedPillPos:
+        case IslandPref::CollapsedPillExpand:
+        case IslandPref::DynamicPillSize:
+        case IslandPref::DynamicPillAnimSpeed:
+        case IslandPref::DynamicPillMargin:
+        case IslandPref::CollapseDelay:
+        case IslandPref::DynamicPillDateFormat:
+        case IslandPref::DynamicPillFullscreen:
+        case IslandPref::TopBarToggleStyle:
+        case IslandPref::DynamicPillHideTimeout:
+            PutIslandPref(pref, value);
+            if (g_island) {
+                ForEachIsland(&Island::OnCollapsedPillSettingChanged);
+            }
+            break;
         case IslandPref::QuickStripGrid:
         case IslandPref::QuickStripRows:
         case IslandPref::QuickStripCols:
@@ -114052,6 +118775,9 @@ constexpr ProfileText kProfileTexts[] = {
     {L"islandPetName", 64},
     {L"islandPetSoundList", kPetSoundListRoom},
     {L"islandCarouselOrder", 32},
+    {L"islandDpItemOrder", 32},
+    {L"islandOverlayStackOrder", 16},
+    {L"islandQuickStripSlots", 8192},
 };
 
 // Everything the island's settings choose, the tray icons pinned and their
@@ -114087,6 +118813,12 @@ std::wstring CaptureProfile(
             EscapeProfileText(SharedTheme::Id(SharedTheme::Choice())) + L"\n";
     number(L"islandCarouselMask", g_carouselTabMask & kCarouselAllMask);
     number(L"islandCarouselVer", 2);
+    EnsureDynamicPillItemsLoaded();
+    number(L"islandDpItemMask", g_dpItemMask & kDpAllMask);
+    number(L"islandDpItemVer", 1);
+    number(L"islandOverlayStackVer", 1);
+    number(L"topIslandBarOpen", Wh_GetIntValue(L"topIslandBarOpen", 0));
+    number(L"unifiedIslandPinned", Wh_GetIntValue(L"unifiedIslandPinned", 0));
     number(L"trayListIsland", g_trayListIcons);
     number(L"animationsIsland", EncodeAnimations(g_animationChoice));
     number(L"placeX", (int)std::lround(g_islandPlace.x * 1000));
@@ -114394,9 +119126,13 @@ bool ApplyProfileSettings(
         if (!info.key || info.pref == IslandPref::Profiles) {
             continue;
         }
-        if (const auto it = numbers.find(info.key);
-            it != numbers.end() && GetIslandPref(info.pref) != it->second) {
-            SetIslandPref(info.pref, it->second);
+        if (const auto it = numbers.find(info.key); it != numbers.end()) {
+            if (GetIslandPref(info.pref) != it->second) {
+                SetIslandPref(info.pref, it->second);
+            } else if (!(info.pref == IslandPref::Theme &&
+                         IsCanonicalThemeActive())) {
+                StoreProfileInt(info.key, it->second);
+            }
         }
     }
     for (const LookNumber& look : kLookNumbers) {
@@ -114454,6 +119190,39 @@ bool ApplyProfileSettings(
     if (texts.contains(L"islandCarouselOrder")) {
         carouselRestored = true;
     }
+    bool dpItemsRestored = false;
+    if (const auto it = numbers.find(L"islandDpItemMask");
+        it != numbers.end()) {
+        Wh_SetIntValue(L"islandDpItemMask", it->second & kDpAllMask);
+        const auto verIt = numbers.find(L"islandDpItemVer");
+        Wh_SetIntValue(L"islandDpItemVer",
+                       verIt != numbers.end() ? verIt->second : 1);
+        dpItemsRestored = true;
+    } else if (const auto verIt = numbers.find(L"islandDpItemVer");
+               verIt != numbers.end()) {
+        Wh_SetIntValue(L"islandDpItemVer", verIt->second);
+    }
+    if (texts.contains(L"islandDpItemOrder")) {
+        dpItemsRestored = true;
+    }
+    if (const auto it = numbers.find(L"islandOverlayStackVer");
+        it != numbers.end()) {
+        Wh_SetIntValue(L"islandOverlayStackVer", it->second);
+    } else if (texts.contains(L"islandOverlayStackOrder")) {
+        Wh_SetIntValue(L"islandOverlayStackVer", 1);
+    }
+    bool unifiedStateRestored = false;
+    if (const auto it = numbers.find(L"topIslandBarOpen");
+        it != numbers.end()) {
+        Wh_SetIntValue(L"topIslandBarOpen", it->second ? 1 : 0);
+        unifiedStateRestored = true;
+    }
+    if (const auto it = numbers.find(L"unifiedIslandPinned");
+        it != numbers.end()) {
+        Wh_SetIntValue(L"unifiedIslandPinned", it->second ? 1 : 0);
+        unifiedStateRestored = true;
+    }
+    const bool quickStripRestored = texts.contains(L"islandQuickStripSlots");
     g_applyingProfile = false;
     LoadPillOrder();
     LoadNotchSides();
@@ -114464,8 +119233,18 @@ bool ApplyProfileSettings(
         LoadCarouselTabsConfig();
         NotifyCarouselTabsChanged();
     }
+    if (dpItemsRestored) {
+        LoadDynamicPillItemsConfig();
+        NotifyDynamicPillItemsChanged();
+    }
+    if (quickStripRestored) {
+        LoadQuickStripConfig();
+    }
     LoadOverlayStackConfig();
     NotifyOverlayStackChanged();
+    if (unifiedStateRestored && g_island) {
+        ForEachIsland(&Island::ReloadUnifiedSavedState);
+    }
     g_iconLook++;
     if (const auto it = texts.find(L"islandMonitor"); it != texts.end()) {
         g_islandMonitor = it->second;
@@ -114709,6 +119488,7 @@ bool RestoreBackup(const std::wstring& text) {
     g_notifyRules.clear();
     g_petSoundsRead = false;
     LoadCarouselTabsConfig();
+    LoadDynamicPillItemsConfig();
     LoadOverlayStackConfig();
     LoadQuickStripConfig();
     LoadIgnoredUpdates();
@@ -114734,9 +119514,12 @@ void ResetIslandSettings() {
     }
     for (PCWSTR name : {L"animationsIsland", L"placeX", L"placeY",
                         L"islandCarouselMask", L"islandCarouselVer",
-                        L"islandOverlayStackVer", L"islandOverlayStackOrder"}) {
+                        L"islandDpItemMask", L"islandDpItemVer",
+                        L"islandOverlayStackVer", L"islandOverlayStackOrder",
+                        L"topIslandBarOpen", L"unifiedIslandPinned"}) {
         Wh_DeleteValue(name);
     }
+    g_dpItemsLoaded = false;
     for (int i = 0; i < kCustomColors; i++) {
         Wh_DeleteValue(kCustomColorKeys[i]);
     }
@@ -116238,9 +121021,18 @@ void Island::OnForegroundChanged(const ForegroundInfo& front) {
     }
     // (A full-screen app that's topmost too came in front: above it again,
     // once for each window coming to the front.)
-    if (g_settings.islandOverFullscreen && m_visible && m_hwnd) {
-        SetWindowPos(m_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    const bool allowOverFs =
+        g_settings.islandOverFullscreen ||
+        (CollapsedPillActive() && g_settings.islandDynamicPillFullscreen);
+    if (allowOverFs && m_visible) {
+        if (m_hwnd && g_settings.islandOverFullscreen) {
+            SetWindowPos(m_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        if (m_main && m_dynamicPill.IsVisible() && m_dynamicPill.Window()) {
+            SetWindowPos(m_dynamicPill.Window(), HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
     }
     if (front.own) {
         return;
@@ -116545,6 +121337,11 @@ void Island::UpdateUsageWatch() {
             fast = true;
             gpu = true;
         }
+        if (g_settings.islandCollapsedPill &&
+            IsDynamicPillItemEnabled(kDpItemSystem) &&
+            !island.m_bar && island.m_main) {
+            wanted = true;
+        }
     });
     g_usageGpuWanted = gpu;
     g_usageCpuTempWanted = cpuTemp;
@@ -116770,7 +121567,9 @@ void Island::OnPreferencesChanged() {
     UpdateShortcutKeys();
     UpdateMonitorWatches();
     if (m_main) {
+        EnsureDynamicPillItemsLoaded();
         m_hud.AttachFactories(m_d2d.get(), m_dwrite.get());
+        InitUnifiedChrome();
         m_hud.SetWheelHandler([this](int steps) {
             m_volWatcher.AdjustStep(steps);
         });
@@ -116800,6 +121599,23 @@ void Island::OnPreferencesChanged() {
             KillTimer(m_hwnd, kI1LcdBrightTimerId);
         }
         RegisterI1Hotkeys();
+        m_topBarExpanded = Wh_GetIntValue(L"topIslandBarOpen", 0) != 0;
+        m_unifiedPinned = Wh_GetIntValue(L"unifiedIslandPinned", 0) != 0;
+        if (UnifiedIslandMode()) {
+            // Dynamic Pill replaces legacy minimized line; clear stale minimized state on startup.
+            if (g_settings.islandCollapsedPill && m_minimized) {
+                m_minimized = false;
+                m_expand = 1;
+                Wh_SetIntValue(MinimizedKey().c_str(), 0);
+            }
+            m_unifiedExpanded = !g_settings.islandCollapsedPill ||
+                                m_unifiedPinned ||
+                                g_settings.islandDefaultPanelStayOpen;
+            if (m_unifiedExpanded && m_visible && !m_minimized) {
+                OpenDefaultPanel();
+            }
+            SyncUnifiedChrome();
+        }
     }
     // The app in focus, as its option is turned on or off (its title too).
     if (!g_settings.islandFocusedApp) {
@@ -116817,7 +121633,8 @@ void Island::OnPreferencesChanged() {
 void Island::UpdateMediaWatch() {
     const bool wanted = AnyIslandLook([](Island& island) {
         return g_settings.islandMedia || g_settings.islandLyrics ||
-               g_settings.islandVisualizer ||
+               g_settings.islandVisualizer || g_settings.islandSongNotice ||
+               (island.UnifiedIslandMode() && g_settings.islandCollapsedPill) ||
                island.PlaceShows(PillGroup::Media) ||
                island.MediaPartWanted(kAppMediaButtons) ||
                island.MediaPartWanted(kAppMediaTitle);
@@ -117658,7 +122475,8 @@ void Island::OnUpdates() {
 
 bool Island::WeatherWanted() const {
     // (An app's own icons can't turn it on: see OnlineGroupAllowed.)
-    return g_settings.islandWeather;
+    return g_settings.islandWeather ||
+           (m_main && CollapsedPillActive() && IsDynamicPillItemEnabled(kDpItemWeather));
 }
 
 bool Island::AnyWeatherWanted() const {
@@ -117856,6 +122674,7 @@ bool Island::Create() {
         IslandLog(L"CreateWindowEx failed: %u", GetLastError());
         return false;
     }
+    DisablePopupDwmChrome(m_hwnd);
     SetWindowLongPtr(m_hwnd, GWLP_USERDATA, (LONG_PTR)this);
     AllowExplorerMessages(m_hwnd);
     if (g_clickThrough) {
@@ -117948,7 +122767,9 @@ bool Island::Create() {
     UpdateShortcutKeys();
     UpdateMonitorWatches();
     if (m_main) {
+        EnsureDynamicPillItemsLoaded();
         m_hud.AttachFactories(m_d2d.get(), m_dwrite.get());
+        InitUnifiedChrome();
         m_hud.SetWheelHandler([this](int steps) {
             m_volWatcher.AdjustStep(steps);
         });
@@ -117974,6 +122795,23 @@ bool Island::Create() {
             SetTimer(m_hwnd, kI1LcdBrightTimerId, 1500, nullptr);
         }
         RegisterI1Hotkeys();
+        m_topBarExpanded = Wh_GetIntValue(L"topIslandBarOpen", 0) != 0;
+        m_unifiedPinned = Wh_GetIntValue(L"unifiedIslandPinned", 0) != 0;
+        if (UnifiedIslandMode()) {
+            // Dynamic Pill replaces legacy minimized line; clear stale minimized state on startup.
+            if (g_settings.islandCollapsedPill && m_minimized) {
+                m_minimized = false;
+                m_expand = 1;
+                Wh_SetIntValue(MinimizedKey().c_str(), 0);
+            }
+            m_unifiedExpanded = !g_settings.islandCollapsedPill ||
+                                m_unifiedPinned ||
+                                g_settings.islandDefaultPanelStayOpen;
+            if (m_unifiedExpanded && m_visible && !m_minimized) {
+                OpenDefaultPanel();
+            }
+            SyncUnifiedChrome();
+        }
     }
     NoteFocusedApp(FindTopAppWindow(m_monitorHandle));
 
@@ -118130,10 +122968,14 @@ void Island::Destroy() {
         m_bannerWnd = nullptr;
     }
     m_hud.Destroy();
+    m_topBarToggle.Destroy();
+    m_dynamicPill.Destroy();
     if (m_main) {
         m_volWatcher.Detach();
         if (m_hwnd) {
             KillTimer(m_hwnd, kI1LcdBrightTimerId);
+            KillTimer(m_hwnd, kUnifiedLeaveTimerId);
+            KillDynamicPillHideTimer();
             UnregisterHotKey(m_hwnd, kHotkeyI1HideShow);
             UnregisterHotKey(m_hwnd, kHotkeyI1MicMute);
         }
@@ -118571,6 +123413,17 @@ void Island::CheckAutoHide() {
         }
         return;
     }
+    // When collapsed Dynamic Pill is active, the Dynamic Pill itself IS the
+    // single unified resting state & activation zone (managed by
+    // UpdateUnifiedAutoCollapse); never let legacy CheckAutoHide minimize it.
+    if (CollapsedPillActive()) {
+        if (m_minimized) {
+            m_minimized = false;
+            m_expand = 1;
+        }
+        m_autoHideAwaySince = 0;
+        return;
+    }
     // (Notches hiding together: the bell's one watches them all.)
     const bool together = m_notch >= 0 && !g_settings.islandNotchEach;
     if (!g_settings.islandAutoHide || m_bar ||
@@ -118643,6 +123496,9 @@ void Island::CheckAutoHide() {
         used = used || panelHolds;
     }
     used = used || PtInRect(&span, cursor);
+    if (UnifiedIslandMode() && CursorInUnifiedCluster(cursor)) {
+        used = true;
+    }
     if (AutoHideDue(used || (smart && !inTheWay))) {
         SetMinimized(true, false);
     }
@@ -119749,10 +124605,7 @@ void Island::ToggleGlobalMicMute() {
     Island* hudOwner = MainIsland() ? MainIsland() : this;
     const int before = MicrophoneMuted();
     if (before < 0) {
-        hudOwner->m_hud.ShowAlert(0xE720, 0xFF9F0A, L"No microphone found", L"",
-                                  hudOwner->HudAnchorPoint(), hudOwner->HudWorkArea(),
-                                  hudOwner->m_scale, 2.0);
-        hudOwner->StartAnimating();
+        hudOwner->ShowHudAlert(0xE720, 0xFF9F0A, L"No microphone found", L"", 2.0);
         return;
     }
     ToggleMicrophone();
@@ -119768,14 +124621,12 @@ void Island::ToggleGlobalMicMute() {
         isl.StartAnimating();
         isl.Render();
     });
-    hudOwner->m_hud.ShowAlert(
+    hudOwner->ShowHudAlert(
         nowMuted ? 0xF781 : 0xE720,
         nowMuted ? 0xFF453A : 0x30D158,
         nowMuted ? L"Microphone muted" : L"Microphone unmuted",
         nowMuted ? L"All microphones silenced" : L"Microphones restored",
-        hudOwner->HudAnchorPoint(), hudOwner->HudWorkArea(),
-        hudOwner->m_scale, 2.0);
-    hudOwner->StartAnimating();
+        2.0);
 }
 
 void Island::TogglePanicMute() {
@@ -119810,12 +124661,11 @@ void Island::TogglePanicMute() {
             isl.StartAnimating();
             isl.Render();
         });
-        main->m_hud.ShowAlert(
+        main->ShowHudAlert(
             0xF781, 0xFF3B30,
             L"Panic Mute ON",
             micState >= 0 ? L"Mic & speaker muted" : L"Speaker muted",
-            main->HudAnchorPoint(), main->HudWorkArea(), main->m_scale, 2.4);
-        main->StartAnimating();
+            2.4);
     } else {
         const bool restoreMic = !main->m_panicPrevMicMuted && MicrophoneMuted() == 1;
         if (restoreMic) {
@@ -119838,11 +124688,10 @@ void Island::TogglePanicMute() {
             isl.StartAnimating();
             isl.Render();
         });
-        main->m_hud.ShowAlert(
+        main->ShowHudAlert(
             0xE720, 0x30D158,
             L"Panic Mute OFF", L"Audio restored",
-            main->HudAnchorPoint(), main->HudWorkArea(), main->m_scale, 2.0);
-        main->StartAnimating();
+            2.0);
     }
 }
 
@@ -120320,17 +125169,18 @@ LRESULT CALLBACK ShortcutKeyProc(int code, WPARAM wParam, LPARAM lParam) {
         return CallNextHookEx(nullptr, code, wParam, lParam);
     }
     const auto* key = (const KBDLLHOOKSTRUCT*)lParam;
-    if (key->flags & LLKHF_INJECTED) {
-        return CallNextHookEx(nullptr, code, wParam, lParam);
-    }
     const bool down = wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN;
-    // Caps Lock or Num Lock let go: the island says how it is now (the key
-    // goes on).
+    // Caps Lock or Num Lock let go: check before LLKHF_INJECTED so IMEs /
+    // keyboard remappers (e.g. EVKey, UniKey, PowerToys) don't swallow lock-key
+    // popups. Our mod never injects VK_CAPITAL or VK_NUMLOCK.
     const int lockBit = LockKeyBit(key->vkCode);
     if (!down && lockBit && (g_shortcutKeys.load() & lockBit)) {
         if (HWND island = g_islandWnd) {
             PostMessage(island, WM_APP_SHORTCUT, 3, (LPARAM)key->vkCode);
         }
+        return CallNextHookEx(nullptr, code, wParam, lParam);
+    }
+    if (key->flags & LLKHF_INJECTED) {
         return CallNextHookEx(nullptr, code, wParam, lParam);
     }
     // A key taken: its repeats and its release too, until it's let go (the
@@ -120438,6 +125288,10 @@ DWORD WINAPI ShortcutThreadProc(LPVOID parameter) {
     SetEvent((HANDLE)parameter);
     HHOOK hook = SetWindowsHookEx(WH_KEYBOARD_LL, ShortcutKeyProc,
                                   g_module, 0);
+    if (!hook) {
+        hook = SetWindowsHookEx(WH_KEYBOARD_LL, ShortcutKeyProc,
+                                GetModuleHandle(nullptr), 0);
+    }
     while (GetMessage(&msg, nullptr, 0, 0) > 0) {
     }
     if (hook) {
@@ -120794,8 +125648,7 @@ void Island::SetBrightness(int level) {
     m_lastBrightExternalAt = NowSeconds();
     m_lastLcdBright = m_brightness;
     if (g_settings.islandBrightnessHud) {
-        m_hud.ShowBrightness(m_brightness, HudAnchorPoint(), HudWorkArea(), m_scale);
-        StartAnimating();
+        ShowHudBrightness(m_brightness);
     }
 }
 
@@ -124493,13 +129346,25 @@ void Island::ShowBanner() {
 }
 
 void Island::ShowToasts(std::vector<IslandToast> toasts) {
+    bool wokeNoti = false;
     for (const auto& toast : toasts) {
         if (toast.notifyMode != kNotifySilent) {
             AddUnread(toast);
+            wokeNoti = true;
         }
     }
     if (!toasts.empty()) {
         PetGlad();
+        if (m_main) {
+            if (wokeNoti) {
+                m_dynamicPill.WakeFromEdgeHide(NowSeconds());
+            }
+            SyncUnifiedChrome();
+            if (wokeNoti) {
+                ArmDynamicPillHideTimer();
+            }
+            StartAnimating();
+        }
     }
     // (A notch without the bell, or another monitor's island not chosen to
     // show them: only its apps' icons. The main island also handles Windows'
@@ -125137,7 +130002,7 @@ void Island::Render(bool force) {
                         g_theme.foreground[2] * 19 + g_theme.icon[0] * 23 +
                         g_theme.icon[1] * 29 + g_theme.icon[2] * 31) +
         std::to_wstring(m_barBlurred) + std::to_wstring(LiquidGlassOn()) +
-        std::to_wstring(m_liquid.Shown()) + L"|";
+        std::to_wstring(m_liquid.StageState()) + L"|";
     for (const auto& slot : m_slots) {
         key += slot.text + L"|" + std::to_wstring((int)(slot.scale * 1000)) +
                L"|" + std::to_wstring((int)std::round(slot.rect.left)) + L"|" +
@@ -125702,13 +130567,16 @@ void Island::Render(bool force) {
         // Round ends, whichever way it stands (a notch: its curves' size).
         const float pillRadius =
             std::min(rect.bottom - rect.top, rect.right - rect.left) / 2;
-        // (Corners chosen less round: the pill's, not its line's.)
+        // (Corners chosen less round: the pill's, not its line's or its
+        // opening morph, so the top island never flashes a square outer frame.)
+        const float cornerRound =
+            std::max(lineMix, 1.0f - std::clamp(open, 0.0f, 1.0f));
         const float shapeRadius =
             m_notch >= 0
                 ? std::min(pillRadius, NotchCurve())
                 : pillRadius *
                       (g_settings.islandPillCorners +
-                       (100 - g_settings.islandPillCorners) * lineMix) /
+                       (100 - g_settings.islandPillCorners) * cornerRound) /
                       100;
         const float bannerRadius = BannerRadius();
         const float radius = std::min(
@@ -127323,7 +132191,9 @@ void Island::Render(bool force) {
         }
     }
     // (Its shapes already fade with the island, see addLiquid.)
-    if (liquid) {
+    const float appearAlpha =
+        m_bar ? (float)std::clamp(m_appear, 0.0, 1.0) : AppearFade();
+    if (liquid && appearAlpha > 0.005f) {
         m_liquid.Show(m_hwnd, m_position, m_size, m_liquidShapes);
         // Drawn for the glass, which is gone (Windows refused its blur):
         // drawn again with its own background.
@@ -127333,6 +132203,9 @@ void Island::Render(bool force) {
         }
     } else {
         m_liquid.Hide();
+    }
+    if (UnifiedIslandMode() && TopBarSuppressed() && !m_away) {
+        PlaceTopBarBehindPanel();
     }
     RenderBarBubble();
     RenderPlacedBanner();
@@ -127420,13 +132293,15 @@ void Island::ShowLockKey(UINT vk) {
         vk == VK_NUMLOCK
             ? (on ? Tr(L"Num Lock on") : Tr(L"Num Lock off"))
             : (on ? Tr(L"Caps Lock on") : Tr(L"Caps Lock off"));
-    m_hud.ShowAlert(0xE765, on ? 0x0A84FF : 0x8E8E93, title, L"",
-                    HudAnchorPoint(), HudWorkArea(), m_scale, 2.0);
-    StartAnimating();
+    ShowHudAlert(0xE765, on ? 0x0A84FF : 0x8E8E93, title, L"", 2.0);
 }
 
 // (On the bar, under it: see RenderBarBubble.)
 void Island::ShowTextBubble(const std::wstring& text, float x) {
+    if (UnifiedIslandMode() || DynamicPillTakesPopup()) {
+        ShowHudAlert(0xE946, 0x0A84FF, text, L"");
+        return;
+    }
     // (The item's name goes: this says more.)
     KillTimer(m_hwnd, kTipTimerId);
     m_pendingTipKey.clear();
@@ -127796,7 +132671,8 @@ void Island::OnInputMethod(WPARAM state, LPARAM layouts) {
             : std::wstring_view{native}.starts_with(text)
                 ? std::wstring(native)
                 : (native[0] ? text + L"  \u00B7  " + native : text);
-        if (m_minimized && !m_bar && HasMainSettings() && TextBubbleHere()) {
+        if (!DynamicPillTakesPopup() && m_minimized && !m_bar &&
+            HasMainSettings() && TextBubbleHere()) {
             ShowTextBubble(label, -1);
         } else {
             ShowStatusNotice(0xE774, 0x0A84FF, Tr(L"Keyboard"), label,
@@ -127810,11 +132686,13 @@ void Island::UpdatePrivacyWatch() {
     if (!m_hwnd || !m_main) {
         return;
     }
-    const bool wanted = AnyIslandLook([](Island&) {
+    const bool wanted = AnyIslandLook([](Island& island) {
         return g_settings.islandPrivacy ||
                (g_settings.islandStatusNotices &&
                 (g_settings.islandNoticeCamera ||
-                 g_settings.islandNoticeMicInUse));
+                 g_settings.islandNoticeMicInUse)) ||
+               (island.m_main && island.CollapsedPillActive() &&
+                IsDynamicPillItemEnabled(kDpItemPrivacy));
     });
     if (wanted == (g_privacyThread != nullptr)) {
         return;
@@ -129084,9 +133962,7 @@ void Island::OnClipboardRead(ClipboardRead* job) {
     m_clipboardShown = what;
     m_clipboardShownAt = now;
     if (m_main) {
-        m_hud.ShowAlert(0xE8C8, 0x0A84FF, title, detail, HudAnchorPoint(),
-                        HudWorkArea(), m_scale, 2.2);
-        StartAnimating();
+        ShowHudAlert(0xE8C8, 0x0A84FF, title, detail, 2.2);
     }
 }
 
@@ -129480,14 +134356,31 @@ void Island::AnimationFrame() {
         expanding = true;
     }
     // Out of the dot (bouncing a little), or back into it.
-    const bool appearing = m_visible && !m_notchGone;
+    const bool appearing = m_visible && !m_notchGone && !TopBarSuppressed();
+    if (appearing && m_away) {
+        m_away = false;
+        if (!m_shownOnce && m_hwnd) {
+            m_shownOnce = true;
+            ShowWindow(m_hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+    const bool unifiedAppear =
+        UnifiedIslandMode() && !m_monitorMove && !m_reshape;
+    const double appearDt =
+        unifiedAppear
+            ? (dt * (std::clamp(g_settings.islandDynamicPillAnimSpeed, 50, 200) /
+                     100.0))
+            : dt;
     if (appearing && (m_monitorMove || m_reshape)
             ? SpringTowards(m_appear, m_appearVelocity, kMoveDot,
                             kDisappearSeconds * 0.6, dt)
-        : appearing ? SpringTowards(m_appear, m_appearVelocity, 1,
-                                    kAppearSeconds, dt, kPanelWidthDamping)
-                    : SpringTowards(m_appear, m_appearVelocity, 0,
-                                    kDisappearSeconds, dt)) {
+        : appearing ? SpringTowards(
+                          m_appear, m_appearVelocity, 1,
+                          unifiedAppear ? 0.34 : kAppearSeconds, appearDt,
+                          unifiedAppear ? 0.90 : kPanelWidthDamping)
+                    : SpringTowards(
+                          m_appear, m_appearVelocity, 0,
+                          unifiedAppear ? 0.24 : kDisappearSeconds, appearDt)) {
         expanding = true;
     } else if (!appearing && !m_away) {
         m_away = true;
@@ -129921,6 +134814,12 @@ void Island::AnimationFrame() {
     panels = m_settingsWindow.Animate(dt) || panels;
     SyncVerticalOverlayStack(false);
     panels = m_hud.Animate(dt) || panels;
+    if (m_main) {
+        UpdateUnifiedAutoCollapse(now);
+        SyncUnifiedChrome();
+        panels = m_topBarToggle.Animate(dt) || panels;
+        panels = m_dynamicPill.Animate(dt) || panels;
+    }
     m_animating = expanding || panels || apps;
 }
 
@@ -129957,6 +134856,19 @@ void Island::SetBarHidden(bool hidden, bool byAuto) {
 }
 
 void Island::SetMinimized(bool minimized, bool keep) {
+    // In Collapsed Dynamic Pill mode, minimize/restore toggles the single
+    // unified Island between Collapsed Dynamic Pill <-> Expanded Island so the
+    // activation pill never vanishes.
+    if (CollapsedPillActive()) {
+        m_minimized = false;
+        m_expand = 1;
+        if (minimized) {
+            CollapseUnifiedIsland();
+        } else {
+            ExpandUnifiedIsland(false);
+        }
+        return;
+    }
     // The notches hide and show together (their one line on the bell's,
     // see Render), unless each one hides on its own.
     if (m_notch >= 0 && !g_settings.islandNotchEach && !g_minimizingNotches) {
@@ -129990,6 +134902,15 @@ void Island::SetMinimized(bool minimized, bool keep) {
         m_defaultPanelAuto = false;
         m_defaultPanelDismissed = false;
         CloseAllPanels();
+        // Unified Island with pill OFF: wake the single thin edge activation
+        // strip so the user can hover/click it to bring the Island back.
+        if (UnifiedIslandMode() && m_visible) {
+            m_away = false;
+            if (!m_shownOnce && m_hwnd) {
+                m_shownOnce = true;
+                ShowWindow(m_hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
         // (A call, an alarm or a reminder the line still shows, with banners
         // even when minimized: Windows' banner for it stays away.)
         if (!WantsTakeover()) {
@@ -130003,7 +134924,13 @@ void Island::SetMinimized(bool minimized, bool keep) {
     PublishAllI1Anchors();
     if (!minimized) {
         m_defaultPanelDismissed = false;
+        if (UnifiedIslandMode()) {
+            m_unifiedExpanded = true;
+        }
         OpenDefaultPanel();
+    }
+    if (m_main) {
+        SyncUnifiedChrome();
     }
     StartAnimating();
 }
@@ -130335,10 +135262,14 @@ void Island::CheckShown() {
     const bool barGone =
         m_barHidden && !BarHidesToLine() && !PetOnLine() &&
         !(g_settings.islandHideClock && !m_hiddenClockCovered);
-    // (Over borderless full-screen apps too, islandOverFullscreen.)
+    // Single fullscreen rule: Dynamic Island mode uses DynamicPillFullscreen;
+    // legacy bar/pill mode uses OverFullscreen (no conflicting double toggle).
+    const bool allowOverFullscreen =
+        CollapsedPillActive() ? g_settings.islandDynamicPillFullscreen
+                              : g_settings.islandOverFullscreen;
     const bool fullscreen =
         IsFullscreenAppOn(CurrentMonitor()) &&
-        (!g_settings.islandOverFullscreen || IsExclusiveFullscreen());
+        (!allowOverFullscreen || IsExclusiveFullscreen());
     const bool show = !barGone && !fullscreen &&
                       !(m_snippingSince &&
                         now - m_snippingSince >= kSnippingHideSeconds);
@@ -130357,10 +135288,19 @@ void Island::CheckShown() {
             if (!m_bannerWanted && !m_waitingToasts.empty()) {
                 SetTimer(m_hwnd, kBannerNextTimerId, kBannerNextMs, nullptr);
             }
-            if (!m_minimized && g_settings.islandDefaultPanel &&
-                g_settings.islandDefaultPanelStayOpen) {
+            if (UnifiedIslandMode() && !m_minimized &&
+                (!g_settings.islandCollapsedPill || m_unifiedPinned ||
+                 g_settings.islandDefaultPanelStayOpen)) {
+                m_unifiedExpanded = true;
                 m_defaultPanelDismissed = false;
                 OpenDefaultPanel();
+            } else if (!m_minimized && g_settings.islandDefaultPanel &&
+                       g_settings.islandDefaultPanelStayOpen) {
+                m_defaultPanelDismissed = false;
+                OpenDefaultPanel();
+            }
+            if (m_main) {
+                SyncUnifiedChrome();
             }
         } else {
             CloseAllPanels();
@@ -130396,11 +135336,26 @@ void Island::Tick() {
     if (m_mediaPanel.IsOpen() && m_mediaPanel.NeedsSecondTick()) {
         m_mediaPanel.Render();
     }
-    if (m_main && g_settings.islandDefaultPanel &&
+    if (m_main && UnifiedIslandMode() && m_visible && !m_minimized &&
+        !m_bannerWanted && !AnyPanelOpen() &&
+        (!g_settings.islandCollapsedPill || m_unifiedPinned ||
+         g_settings.islandDefaultPanelStayOpen)) {
+        m_unifiedExpanded = true;
+        m_defaultPanelDismissed = false;
+        OpenDefaultPanel();
+    } else if (m_main && g_settings.islandDefaultPanel &&
         g_settings.islandDefaultPanelStayOpen && !m_minimized && !m_away &&
         m_visible && !m_bannerWanted && !m_defaultPanelDismissed &&
         !AnyPanelOpen()) {
         OpenDefaultPanel();
+    }
+    if (m_main) {
+        UpdateUnifiedAutoCollapse(NowSeconds());
+        SyncUnifiedChrome();
+        if ((m_dynamicPill.IsVisible() && !m_dynamicPill.IsEdgeTuckedSettled()) ||
+            m_topBarToggle.IsVisible()) {
+            StartAnimating();
+        }
     }
     if (m_main) {
         const bool idleNow = (m_minimized || m_away || !m_visible) && !AnyPanelOpen() && !m_animating;
@@ -133117,12 +138072,15 @@ void Island::ShowStatusNotice(WCHAR glyph,
     // Route status notices through the dedicated No-Activate HUD so they never
     // steal focus or collide with incoming Notification Banners.
     const double durSec = shownMs > 0 ? std::clamp(shownMs / 1000.0, 1.5, 6.0) : 2.8;
-    m_hud.ShowAlert(glyph, color, title, text, HudAnchorPoint(), HudWorkArea(), m_scale, durSec);
-    StartAnimating();
+    ShowHudAlert(glyph, color, title, text, durSec);
 }
 
 void NotifyCarouselTabsChanged() {
     ForEachIsland(&Island::SyncCarouselTabs);
+}
+
+void NotifyDynamicPillItemsChanged() {
+    ForEachIsland(&Island::OnDynamicPillItemsChanged);
 }
 
 void NotifyOverlayStackChanged() {
@@ -133149,7 +138107,8 @@ void Island::NoteSongChange() {
     if (!m_main || m_notchBase) {
         return;
     }
-    if (!g_settings.islandSongNotice || !g_settings.islandMedia) {
+    if (!g_settings.islandSongNotice ||
+        !(g_settings.islandMedia || UnifiedIslandMode())) {
         if (!m_songKey.empty()) {
             StopSongNotice();
         }
@@ -133217,6 +138176,14 @@ void Island::ShowSongNotice() {
     }
     if (g_settings.islandTrackMinDuration > 0 &&
         state.duration < (double)g_settings.islandTrackMinDuration) {
+        return;
+    }
+    if (UnifiedIslandMode() || DynamicPillTakesPopup()) {
+        PrepareDynamicPillForPopup();
+        m_dynamicPill.ShowTrackChange(state.title, state.artist, state.appId,
+                                      state.thumbnail, state.thumbnailSerial,
+                                      false, HudDurationSec());
+        StartAnimating();
         return;
     }
     IslandToast toast;
@@ -137362,13 +142329,51 @@ bool Island::PanelPlace(IslandItem item,
         return true;
     }
     if (!m_bar) {
+        if (UnifiedIslandMode() && item == IslandItem::None) {
+            const RECT work = HudWorkArea();
+            if (CollapsedPillActive() &&
+                (!TopBarEffectivelyOpen() || m_dynamicPill.IsAtBottom())) {
+                const bool bottom = m_dynamicPill.IsAtBottom();
+                const POINT pAnchor = m_dynamicPill.AnchorCenterForExpanded(m_scale);
+                RECT src = m_dynamicPill.RestPillScreenRect();
+                if (src.right <= src.left || src.bottom <= src.top) {
+                    const LONG hw = (LONG)std::round(64.0f * m_scale);
+                    const LONG hh = (LONG)std::round(36.0f * m_scale);
+                    src = {pAnchor.x - hw, bottom ? pAnchor.y - hh : pAnchor.y,
+                           pAnchor.x + hw, bottom ? pAnchor.y : pAnchor.y + hh};
+                }
+                *anchor = pAnchor;
+                *source = {(float)src.left, (float)src.top, (float)src.right, (float)src.bottom};
+                *direction = bottom ? Panel::Direction::Up : Panel::Direction::Down;
+                *fromPill = true;
+                *behind = false;
+                return true;
+            }
+            if (!TopBarEffectivelyOpen()) {
+                const LONG cx = (work.right > work.left)
+                                    ? ((work.left + work.right) / 2)
+                                    : (m_position.x + (LONG)((m_pill.left + m_pill.right) * 0.5f));
+                const int marginPx = std::clamp(g_settings.islandDynamicPillMargin,
+                                                kDynamicPillMarginMin, kDynamicPillMarginMax);
+                const LONG topY = (work.bottom > work.top ? work.top : 0) +
+                                  (LONG)std::lround((float)marginPx * m_scale);
+                const float hw = std::round(70.0f * m_scale);
+                const float hh = std::round(28.0f * m_scale);
+                *anchor = {cx, topY};
+                *source = {(float)cx - hw, (float)topY, (float)cx + hw, (float)topY + hh};
+                *direction = Panel::Direction::Down;
+                *fromPill = true;
+                *behind = false;
+                return true;
+            }
+        }
         // Under the pill, under the item clicked (its middle for the
         // settings), coming out from behind it.
         LONG anchorY = m_position.y +
                        (LONG)(AtBottom() ? m_pill.top - gap
                                          : m_pill.bottom + gap);
-        if (OverlayStackPopupBeforePanel() && m_hud.WantsVisible()) {
-            const RECT hr = m_hud.VisibleScreenRect();
+        if (OverlayStackPopupBeforePanel() && m_dynamicPill.IsStandalonePopup()) {
+            const RECT hr = m_dynamicPill.PillScreenRect();
             if (hr.right > hr.left && hr.bottom > hr.top) {
                 anchorY = AtBottom()
                               ? std::min(anchorY, hr.top - (LONG)std::lround(gap))
@@ -137409,8 +142414,8 @@ bool Island::PanelPlace(IslandItem item,
     }
     const LONG barAnchorX = m_position.x + (LONG)((from.left + from.right) / 2);
     LONG barAnchorY = m_position.y + (LONG)(m_pill.bottom + gap);
-    if (OverlayStackPopupBeforePanel() && m_hud.WantsVisible()) {
-        const RECT hr = m_hud.VisibleScreenRect();
+    if (OverlayStackPopupBeforePanel() && m_dynamicPill.IsStandalonePopup()) {
+        const RECT hr = m_dynamicPill.PillScreenRect();
         const LONG halfW = (LONG)std::lround(190 * m_scale);
         if (hr.right > hr.left && hr.bottom > hr.top &&
             barAnchorX + halfW > hr.left && barAnchorX - halfW < hr.right) {
@@ -138646,15 +143651,27 @@ LRESULT Island::HandleMessage(HWND hWnd, UINT msg, WPARAM wParam,
                     ListDrives(arrived, removed);
                 }
             }
-            AcquireSRWLockShared(&g_drivesLock);
+            AcquireSRWLockExclusive(&g_drivesLock);
             const std::vector<RemovableDrive> drives = g_drives;
-            ReleaseSRWLockShared(&g_drivesLock);
+            std::vector<std::pair<bool, std::wstring>> driveNotices;
+            if (m_main && !g_driveNotices.empty()) {
+                driveNotices.swap(g_driveNotices);
+            }
+            ReleaseSRWLockExclusive(&g_drivesLock);
             // (Listed by the main island; the others follow.)
             ForEachIsland([&](Island& island) {
                 island.m_drives = drives;
                 island.m_drivesPanel.SetDrives(drives);
                 island.Relayout();
             });
+            if (m_main && g_settings.islandUsbNotify) {
+                for (const auto& [arrived, name] : driveNotices) {
+                    ShowHudAlert(0xE88E, arrived ? 0x0A84FF : 0x8E8E93,
+                                 arrived ? Tr(L"USB drive plugged in")
+                                         : Tr(L"USB drive removed"),
+                                 name);
+                }
+            }
             return 0;
         }
         case WM_DEVICECHANGE:
@@ -138690,15 +143707,14 @@ LRESULT Island::HandleMessage(HWND hWnd, UINT msg, WPARAM wParam,
                     KillTimer(m_hwnd, kI1LcdBrightTimerId);
                     return 0;
                 }
-                if (!m_away && NowSeconds() > m_lastBrightExternalAt + 1.0) {
+                if ((!m_away || CollapsedPillActive()) && NowSeconds() > m_lastBrightExternalAt + 1.0) {
                     SYSTEM_POWER_STATUS ps{};
                     const bool onAc = !MergedBridge::GetPowerStatusCached(&ps) || ps.ACLineStatus != 0;
                     const int lvl = I1Modules::AudioHud::ReadPanelBrightness(onAc);
                     if (lvl >= 0) {
                         if (m_lastLcdBright >= 0 && lvl != m_lastLcdBright) {
                             m_brightness = lvl;
-                            m_hud.ShowBrightness(lvl, HudAnchorPoint(), HudWorkArea(), m_scale);
-                            StartAnimating();
+                            ShowHudBrightness(lvl);
                         }
                         m_lastLcdBright = lvl;
                     } else if (m_lastLcdBright < 0) {
@@ -138764,7 +143780,9 @@ LRESULT Island::HandleMessage(HWND hWnd, UINT msg, WPARAM wParam,
                 // app; the app in front changing asks again.)
                 if (AnyIslandLook([](Island& island) {
                         return island.m_visible &&
-                               g_settings.islandInputMethod;
+                               (g_settings.islandInputMethod ||
+                                (g_settings.islandStatusNotices &&
+                                 g_settings.islandNoticeInputMethod));
                     })) {
                     StartInputMethodQuery();
                 }
@@ -138970,6 +143988,30 @@ LRESULT Island::HandleMessage(HWND hWnd, UINT msg, WPARAM wParam,
                     return 0;
                 }
                 HideBanner();
+                return 0;
+            }
+            if (wParam == kUnifiedLeaveTimerId) {
+                if (!CollapsedPillActive() || !m_unifiedExpanded ||
+                    m_unifiedPinned || g_settings.islandDefaultPanelStayOpen) {
+                    KillTimer(m_hwnd, kUnifiedLeaveTimerId);
+                    return 0;
+                }
+                UpdateUnifiedAutoCollapse(NowSeconds());
+                if (!m_unifiedExpanded) {
+                    KillTimer(m_hwnd, kUnifiedLeaveTimerId);
+                }
+                return 0;
+            }
+            if (wParam == kDynamicPillHideTimerId) {
+                KillDynamicPillHideTimer();
+                if (CollapsedPillActive() && !m_unifiedExpanded &&
+                    g_settings.islandDynamicPillHideTimeout > 0) {
+                    if (!m_dynamicPill.CheckEdgeHideTimeout(NowSeconds())) {
+                        ArmDynamicPillHideTimer();
+                    } else {
+                        StartAnimating();
+                    }
+                }
                 return 0;
             }
             if (wParam == kBannerClickTimerId) {
@@ -139229,15 +144271,19 @@ LRESULT Island::HandleMessage(HWND hWnd, UINT msg, WPARAM wParam,
                     NowSeconds() >= m_suppressVolHudUntil) {
                     const int pct = (int)(lParam & 0xFF);
                     const bool muted = (lParam & 0x100) != 0;
-                    m_hud.ShowVolume(pct, muted, HudAnchorPoint(), HudWorkArea(), m_scale);
-                    StartAnimating();
+                    ShowHudVolume(pct, muted);
                 }
             }
             return 0;
 
         case WM_HOTKEY:
             if (wParam == kHotkeyI1HideShow) {
-                SetMinimized(!m_minimized);
+                if (CollapsedPillActive()) {
+                    if (m_unifiedExpanded) CollapseUnifiedIsland();
+                    else ExpandUnifiedIsland(false);
+                } else {
+                    SetMinimized(!m_minimized);
+                }
                 return 0;
             }
             if (wParam == kHotkeyI1MicMute) {
@@ -139335,11 +144381,11 @@ LRESULT Island::HandleMessage(HWND hWnd, UINT msg, WPARAM wParam,
                     PetSongStep();
                     NoteSongChange();
                     if (snap.thumbnail && !snap.thumbnail->empty()) {
-                        m_hud.UpdateTrackArt(snap.title, snap.artist, snap.sourceAumid,
-                                             *snap.thumbnail, snap.thumbSerial, snap.artLoading);
+                        m_dynamicPill.UpdateTrackArt(snap.title, snap.sourceAumid,
+                                                     *snap.thumbnail, snap.thumbSerial, snap.artLoading);
                     } else {
-                        m_hud.UpdateTrackArt(snap.title, snap.artist, snap.sourceAumid,
-                                             {}, snap.thumbSerial, snap.artLoading);
+                        m_dynamicPill.UpdateTrackArt(snap.title, snap.sourceAumid,
+                                                     {}, snap.thumbSerial, snap.artLoading);
                     }
                     Render();
                     break;
@@ -139367,12 +144413,11 @@ LRESULT Island::HandleMessage(HWND hWnd, UINT msg, WPARAM wParam,
                             serial = snap.thumbSerial;
                             loading = snap.artLoading;
                         }
-                        // Don't require live snap.playing: payload came from a
-                        // confirmed audible track change. Without a matching live
-                        // snapshot, show the title with a spinner (no art yet).
-                        m_hud.ShowTrackChange(payload->title, payload->artist, payload->sourceAumid,
-                                              tb, serial, loading,
-                                              HudAnchorPoint(), HudWorkArea(), m_scale);
+                        // All popups route exclusively through DynamicIslandPill (#1).
+                        PrepareDynamicPillForPopup();
+                        m_dynamicPill.ShowTrackChange(
+                            payload->title, payload->artist, payload->sourceAumid,
+                            tb, serial, loading, HudDurationSec());
                         StartAnimating();
                     }
                     break;
@@ -139729,6 +144774,7 @@ LRESULT Island::HandleMessage(HWND hWnd, UINT msg, WPARAM wParam,
                 StartAnimating();
                 Render();
             }
+            NotifyUnifiedClusterMouseLeave();
             return 0;
 
         case WM_LBUTTONDOWN: {
@@ -140005,6 +145051,12 @@ void StartIslandAnimation() {
     ForEachIsland(&Island::StartAnimating);
 }
 
+void NotifyUnifiedClusterMouseLeave() {
+    if (Island* main = MainIsland()) {
+        main->OnUnifiedClusterMouseLeave();
+    }
+}
+
 void RunIslandFrames() {
     for (Island* island : std::vector<Island*>(g_islands)) {
         if (island->Animating()) {
@@ -140053,7 +145105,9 @@ constexpr IslandClass kIslandClasses[] = {
     {kPanelClassName, PanelWndProc, 0, true},
     {kBannerClassName, BannerWndProc, CS_DBLCLKS, true},
     {kGlassClassName, GlassWndProc, 0, false},
-    {kHudClassName, HudWndProc, 0, true}};
+    {kHudClassName, HudWndProc, 0, true},
+    {kTopToggleClassName, TopToggleWndProc, 0, true},
+    {kDynamicPillClassName, DynamicPillWndProc, 0, true}};
 
 bool RegisterIslandClasses() {
     WNDCLASS windowClass{};
@@ -140865,6 +145919,7 @@ void LoadSettings() {
     LoadNotificationScreens();
     LoadAnimationSettings();
     LoadCarouselTabsConfig();
+    LoadDynamicPillItemsConfig();
     LoadOverlayStackConfig();
     LoadQuickStripConfig();
     LoadTrayListSetting();

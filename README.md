@@ -1,8 +1,8 @@
-# Window Island (Windhawk Mod v3.5.0)
+# Window Island (Windhawk Mod v3.6.0)
 
 [![Buy Me a Coffee on Ko-fi](https://img.shields.io/badge/Ko--fi-Support%20%2F%20Buy%20Me%20a%20Coffee-FF5E5B?style=flat-square&logo=ko-fi&logoColor=white)](https://ko-fi.com/lovinu)
 
-> **Mod ID:** `window-island` · **Version:** 3.5.0 · **Author:** lovinu99 · **License:** GPL-3.0 · **Support:** [ko-fi.com/lovinu](https://ko-fi.com/lovinu)
+> **Mod ID:** `window-island` · **Version:** 3.6.0 · **Author:** lovinu99 · **License:** GPL-3.0 · **Support:** [ko-fi.com/lovinu](https://ko-fi.com/lovinu)
 
 **Window Island** is a fork of **Mac Island & Dock (v3.5.0)** by caliberda (`https://github.com/cesarkali`, `https://island.caliberda.com.br`), unified into a single `mod.wh.cpp` Windhawk mod. It adds Windows 11 24H2/25H2 taskbar XAML / FlyoutFrame hook patterns based on mods by m417z (`https://github.com/ramensoftware/windhawk-mods`), running as one `windhawk.exe -tool-mod` process alongside `explorer.exe`.
 
@@ -26,7 +26,7 @@ All features live in one `mod.wh.cpp` (no split island namespaces). Read it via 
 |---|---|---|---|---|
 | Base mod (dock, panels, transparent taskbar) | Mac Island & Dock v3.5.0 | caliberda — [GitHub](https://github.com/cesarkali) · [Homepage](https://island.caliberda.com.br) | GPL-3.0 | GPL-3.0 |
 | Taskbar XAML / FlyoutFrame hook patterns | ramensoftware/windhawk-mods | m417z — [ramensoftware/windhawk-mods](https://github.com/ramensoftware/windhawk-mods) | GPL-3.0 | GPL-3.0 |
-| Fork & enhancements | Window Island v3.5.0 | lovinu99 | GPL-3.0 | GPL-3.0 |
+| Fork & enhancements | Window Island v3.6.0 | lovinu99 | GPL-3.0 | GPL-3.0 |
 
 The merged mod is distributed under **GPL-3.0**.
 
