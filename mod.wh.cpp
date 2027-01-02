@@ -60,6 +60,7 @@ Please support and credit the original authors when sharing or building upon thi
   $description: What happens to the Windows taskbar (Dock is Windows 11 only).
   $options:
   - dock: "Dock: compact and floating, see-through, like on macOS"
+  - dockOverlay: "Dock over apps: floating over windows (apps show behind it instead of wallpaper)"
   - windowsTransparent: "Windows taskbar, transparent: only the apps, with a soft shadow, hiding itself"
   - windowsApps: "Windows taskbar, only the apps (the island shows the rest)"
   - windows: "Windows taskbar, unchanged (to use other taskbar mods)"
@@ -89,6 +90,9 @@ Please support and credit the original authors when sharing or building upon thi
   - revealHeight: 0
     $name: Height over the bottom edge that brings it up (px at 100% scale)
     $description: Reveal zone height across monitors. 0 = automatic (edge only, or icon height above another monitor; 0-120, default 0).
+  - approachReveal: false
+    $name: Pre-reveal when cursor dives toward the bottom
+    $description: Reveal the hidden dock early when moving the cursor briskly downward near the bottom edge, letting you glide to an app in one sweep.
   - hideDelay: 400
     $name: Wait before hiding (ms)
     $description: Delay after the mouse leaves before hiding (0-5000, default 400).
@@ -159,6 +163,18 @@ Please support and credit the original authors when sharing or building upon thi
     - icon: Only the app's icon peeks out, bouncing
     - dock: The whole dock shows up
     - none: Nothing
+  - attentionPosition: app
+    $name: Where the peeking app icon bounces
+    $description: Horizontal position where the bouncing app icon appears when the dock is hidden.
+    $options:
+    - app: Above the app's icon on the dock
+    - center: Center of the screen
+  - edgeColorStrip: false
+    $name: Color indicator strip at the bottom when hidden
+    $description: Show a thin color-coded indicator strip at the bottom screen edge aligned with each dock icon while the dock is hidden, so you can aim straight at an app in one move.
+  - edgeColorStripHeight: 4
+    $name: Color indicator strip height (px)
+    $description: Thickness of the bottom color indicator strip in pixels (2-12, default 4).
   - hideStart: true
     $name: Hide the Windows Start button on the dock
     $description: Hide the Start button on the Dock (Windows key, Win+X, and Island 1's power menu still open Start).
@@ -195,11 +211,6 @@ Please support and credit the original authors when sharing or building upon thi
     - fps30: Battery saver (30 FPS)
   $name: Dock animations
   $description: Applies to Dock and transparent taskbar; Island 1 animation settings initialize from these values.
-- I2_Modules:
-  - MediaPopupMinDurationSec: 90
-    $name: Track-change HUD minimum duration (seconds)
-    $description: Default minimum duration filter (managed in Island Settings > Popups; default 90s = 1m 30s). Ignores ads, Shorts, Reels, and short clips.
-  $name: Island — Media HUD
 - I2_Shortcuts:
   - HideShowHotkeyEnabled: false
     $name: Enable hide/show hotkey
@@ -8698,12 +8709,14 @@ void StartReadyThread(LPTHREAD_START_ROUTINE proc, HANDLE* thread, DWORD* id) {
 using namespace winrt::Windows::UI::Xaml;
 
 enum class AttentionMode { Icon, Dock, None };
+enum class AttentionPosition { App, Center };
 
 struct {
     // What the taskbar is: the mod's dock, or the Windows taskbar (all of it,
     // or only its apps).
     enum class TaskbarMode {
         Dock,
+        DockOverlay,
         Windows,
         WindowsApps,
         WindowsTransparent,
@@ -8727,6 +8740,7 @@ struct {
     // The strip over the bottom edge that brings the taskbar up, in DIPs, on
     // every monitor; 0 automatic (see EdgeStripPixels).
     int revealHeight;
+    bool approachReveal;
     bool fullscreenGuard;
     bool hideTray;
     // The dock without the Windows Start button between its apps
@@ -9374,11 +9388,11 @@ struct {
     // height), and its texts' own size, in percent.
     int islandIconSize;
     int islandTextSize;
-    // The minimized line's opacity (percent; at 0 it's unseen, and the mouse
-    // still brings the island back), the length of the strip along the edge
-    // that brings it back (px at 100%), the panels' size (percent of the
-    // screen's scaling) and the widest the playing title gets on the pill
-    // (px at 100%).
+    // The minimized line's and Dynamic Island's edge-tucked bar opacity
+    // (percent; at 0 it's unseen, and the mouse still brings the island
+    // back), the length of the strip along the edge that brings it back (px
+    // at 100%), the panels' size (percent of the screen's scaling) and the
+    // widest the playing title gets on the pill (px at 100%).
     int islandLineOpacity;
     int islandActivationWidth;
     int islandPanelSize;
@@ -9428,6 +9442,9 @@ struct {
     // (dock.separator).
     bool dockSeparator;
     AttentionMode attentionMode;
+    AttentionPosition attentionPosition;
+    bool edgeColorStrip;
+    int edgeColorStripHeight;
     // The Vice theme's colors (see kVicePalettes; islandViceOwnColor
     // 0xRRGGBB, a palette made from it) and its neon flowing and glowing
     // like real neon (see Island::UpdateViceFlowTimer).
@@ -9476,6 +9493,7 @@ struct {
     int islandDynamicPillHideTimeout;
     int islandDynamicPillDateFormat;
     bool islandDynamicPillFullscreen;
+    bool islandDynamicPillFullscreenPopups;
     int islandTopBarToggleStyle;
 } g_settings;
 
@@ -10338,7 +10356,15 @@ std::atomic<bool> g_dockUnavailable;
 // The mod's dock (otherwise, the Windows taskbar, and the mod only adds the
 // island).
 bool IsDock() {
-    return g_settings.taskbarMode == decltype(g_settings.taskbarMode)::Dock &&
+    return (g_settings.taskbarMode == decltype(g_settings.taskbarMode)::Dock ||
+            g_settings.taskbarMode ==
+                decltype(g_settings.taskbarMode)::DockOverlay) &&
+           !g_dockUnavailable;
+}
+
+bool IsDockOverlay() {
+    return g_settings.taskbarMode ==
+               decltype(g_settings.taskbarMode)::DockOverlay &&
            !g_dockUnavailable;
 }
 
@@ -10377,6 +10403,10 @@ bool AnimatesIcons() {
 std::atomic<double> g_backdropLight{0.5};
 
 std::atomic<bool> g_unloading;
+
+bool DockOverlayPinnedVisible() {
+    return IsDockOverlay() && !g_settings.autoHide && !g_unloading;
+}
 
 // The account's SID as text (empty if it can't be read).
 const std::wstring& UserSid() {
@@ -10569,6 +10599,19 @@ std::atomic<double> g_lastFlashTime{0};
 // in screen pixels, and when that was measured (see RecordAttentionButton).
 std::atomic<int> g_attentionButtonX{0};
 std::atomic<double> g_attentionButtonTime{0};
+// Thread-safe snapshot of each dock icon's resting screen center X (updated
+// on the main dock's render pass) so RunAttentionIcon can bounce right over
+// the app's own dock button even when the dock is hidden.
+struct DockIconEntry {
+    std::wstring appId;
+    int centerX = 0;
+    int widthPx = 0;
+    bool open = false;
+    bool operator==(const DockIconEntry&) const = default;
+};
+SRWLOCK g_dockIconCentersLock = SRWLOCK_INIT;
+std::vector<DockIconEntry> g_dockIconCenters;
+std::atomic<uint64_t> g_dockIconCentersRev{0};
 
 // Until when the dock stays up no matter what, in NowSeconds() time, while an
 // app clicked in it opens (see KeepDockShown).
@@ -12048,6 +12091,8 @@ std::wstring WindowAppKey(HWND hWnd);
 void PostAttentionRequest(HWND app, std::wstring appId);
 void ScheduleTaskbarHide(HWND hTaskbarWnd, UINT delayMs);
 void SlideTo(HWND hWnd, const RECT& target, int durationMs, bool show);
+bool StepAsyncSlide(double now);
+double SpringOut(double t);
 
 // Whether the taskbar itself has the dock shown: it calls SlideWindow to
 // show and hide it (see TrayUI_SlideWindow_Hook).
@@ -12191,6 +12236,18 @@ HWND g_dockHovered;
 // shows nothing new). Taskbar thread only (the taskbars all live on it).
 HWND g_slidingTaskbar;
 bool g_slidingHides;
+struct AsyncSlideState {
+    bool active = false;
+    HWND wnd = nullptr;
+    RECT start{};
+    RECT target{};
+    double begin = 0.0;
+    double duration = 0.0;
+    bool show = false;
+};
+AsyncSlideState g_asyncSlide;
+bool g_redirectSlideOriginal = false;
+RECT g_redirectSlideRect{};
 // A show Windows makes at once (no animation) with the user not reaching for
 // the dock: its window goes up cut to nothing, and the dock shows only if it's
 // still up this long after (see TrayUI_SlideWindow_Hook). Styling it again,
@@ -12696,11 +12753,15 @@ void RecordAttentionButton(FrameworkElement const& button) {
         return;
     }
     const auto offset = button.ActualOffset();
+    double liftX = 0.0;
+    if (DockIcon* icon = FindDockIcon(button); icon && icon->lift) {
+        liftX = icon->lift.X();
+    }
     const double center =
         parent.TransformToVisual(nullptr)
             .TransformPoint({offset.x, offset.y})
             .X +
-        button.ActualWidth() / 2;
+        button.ActualWidth() / 2 + liftX;
     POINT pt{MulDiv((int)std::lround(center), GetDpiForWindow(g_dock.wnd), 96),
              0};
     ClientToScreen(g_dock.wnd, &pt);
@@ -13880,7 +13941,8 @@ void OnRendering(winrt::Windows::Foundation::IInspectable const&,
     bool failed = true;
     bool busy = false;
     Safely(L"Drawing the icons", [&] {
-        busy = OnRenderingUnsafe(now, dt);
+        const bool slidingNow = StepAsyncSlide(now);
+        busy = OnRenderingUnsafe(now, dt) || slidingNow;
         // (Taskbars gone with their monitor are let go, with their apps
         // area and their clip.)
         std::erase_if(g_otherDocks, [](const auto& state) {
@@ -13939,11 +14001,15 @@ bool OnRenderingUnsafe(double now, double dt) {
     } else if (xamlRoot) {
         scale = xamlRoot.RasterizationScale();
     }
-    POINT pt;
+    POINT pt{};
+    const bool hasCursor = GetCursorPos(&pt) != FALSE;
     double mouseX = 0, mouseY = -1;
-    if (GetCursorPos(&pt) && ScreenToClient(g_dock.wnd, &pt)) {
-        mouseX = pt.x / scale;
-        mouseY = pt.y / scale;
+    if (hasCursor) {
+        POINT clientPt = pt;
+        if (ScreenToClient(g_dock.wnd, &clientPt)) {
+            mouseX = clientPt.x / scale;
+            mouseY = clientPt.y / scale;
+        }
     }
     const double clientWidth = content && content.ActualWidth() > 0
                                    ? content.ActualWidth()
@@ -14225,8 +14291,32 @@ bool OnRenderingUnsafe(double now, double dt) {
 
     // The mouse on the dock: on its shelf, as big as it grew last frame (its
     // magnified icons included); on the transparent taskbar, over its apps.
+    // During an async slide-in, evaluate hover against the FINAL target rect
+    // and blend magnification smoothly with slide progress so rise + wave
+    // animate as one unified liquid motion (zero two-stage jerk).
+    const bool slideShowing =
+        g_asyncSlide.active && g_asyncSlide.wnd == g_dock.wnd && g_asyncSlide.show;
+    const bool slideHiding =
+        g_asyncSlide.active && g_asyncSlide.wnd == g_dock.wnd && !g_asyncSlide.show;
+    double slideMagWeight = 1.0;
     bool hovering = false;
-    if (!placed.empty() && mouseY <= clientHeight + 2) {
+    if (slideHiding) {
+        hovering = false;
+    } else if (slideShowing && !placed.empty() && hasCursor) {
+        const double slideT = g_asyncSlide.duration > 0.0
+                                  ? std::clamp((now - g_asyncSlide.begin) / g_asyncSlide.duration, 0.0, 1.0)
+                                  : 1.0;
+        slideMagWeight = std::clamp(SpringOut(slideT), 0.0, 1.0);
+        const double targetMouseX = (pt.x - g_asyncSlide.target.left) / scale;
+        const double targetMouseY = (pt.y - g_asyncSlide.target.top) / scale;
+        const double spanL = dock ? (restLeft - 24.0) : (left - 24.0);
+        const double spanR = dock ? (restRight + 24.0) : (right + 24.0);
+        if (targetMouseX >= spanL && targetMouseX <= spanR &&
+            targetMouseY >= (dock ? (restTop - 56.0) : -56.0)) {
+            mouseX = targetMouseX;
+            hovering = true;
+        }
+    } else if (!placed.empty() && mouseY <= clientHeight + 2) {
         if (dock) {
             const double shelfLeft =
                 std::min(restLeft, (double)g_dock.shelfNow.X);
@@ -14245,7 +14335,8 @@ bool OnRenderingUnsafe(double now, double dt) {
     }
     const double follow = AnimationLevel() >= 2
                               ? 1.0
-                              : 1 - std::exp(-dt * kMagnificationFollow);
+                              : 1 - std::exp(-dt * kMagnificationFollow *
+                                             (slideShowing ? 1.8 : 1.0));
 
     bool busy = hovering || !g_dock.scaleSettled;
     // The icons still moving (growing, sliding, bouncing).
@@ -14318,7 +14409,7 @@ bool OnRenderingUnsafe(double now, double dt) {
                                     g_settings.magnificationRange;
             if (distance < 1) {
                 const double bell = 0.5 + 0.5 * std::cos(kPi * distance);
-                target = 1 + (maxScale - 1) * bell;
+                target = 1 + (maxScale - 1) * bell * slideMagWeight;
             }
         }
         icon.magnification += (target - icon.magnification) * follow;
@@ -14479,6 +14570,29 @@ bool OnRenderingUnsafe(double now, double dt) {
     }
 
     if (dock) {
+        if (g_dock.isMain && g_dock.wnd && !placed.empty()) {
+            const UINT dockDpi = GetDpiForWindow(g_dock.wnd);
+            std::vector<DockIconEntry> centers;
+            centers.reserve(placed.size());
+            for (auto& item : placed) {
+                if (!item.icon || !item.icon->app) continue;
+                std::wstring id = DockIconAppId(*item.icon, item.button);
+                if (id.empty()) continue;
+                POINT pt{MulDiv((int)std::lround(item.restCenter), dockDpi, 96), 0};
+                ClientToScreen(g_dock.wnd, &pt);
+                const int wPx = MulDiv((int)std::lround(item.width), dockDpi, 96);
+                centers.push_back({std::move(id), pt.x, wPx, item.icon->open});
+            }
+            AcquireSRWLockShared(&g_dockIconCentersLock);
+            const bool same = (centers == g_dockIconCenters);
+            ReleaseSRWLockShared(&g_dockIconCentersLock);
+            if (!same) {
+                AcquireSRWLockExclusive(&g_dockIconCentersLock);
+                g_dockIconCenters = std::move(centers);
+                ReleaseSRWLockExclusive(&g_dockIconCentersLock);
+                g_dockIconCentersRev.fetch_add(1, std::memory_order_release);
+            }
+        }
         // The shelf around the icons as they're drawn, as high as the
         // tallest one.
         const winrt::Windows::Foundation::Rect shelf =
@@ -16657,7 +16771,8 @@ bool DockTrayShown() {
 // Only while the taskbar hides itself: Windows asks this also with its
 // auto-hide off (as Start closes), and the dock would go.
 bool DockMayHide(HWND hWnd) {
-    if (g_unloading || !g_taskbarAutoHides || !IsDock() || hWnd != g_dock.wnd ||
+    if (g_unloading || !g_taskbarAutoHides || !IsDock() ||
+        DockOverlayPinnedVisible() || hWnd != g_dock.wnd ||
         g_dock.roomOpen ||
         g_dockHovered || IsRectEmpty(&g_dock.shelfRest) || DockTrayShown() ||
         IsKeptShown(hWnd) || JumpListOpen(hWnd)) {
@@ -16852,6 +16967,61 @@ void EndQuietShow(HWND hWnd) {
 // Defined further down.
 bool TaskbarSeeThrough();
 void PaintTaskbarClear(HWND hWnd);
+
+bool CanAsyncSlide(HWND hWnd) {
+    if (!hWnd || !AnimatesIcons() || g_unloading) return false;
+    if (hWnd == g_dock.wnd) return g_dock.frame.get() != nullptr;
+    for (const auto& state : g_otherDocks) {
+        if (state && state->wnd == hWnd) {
+            return state->frame.get() != nullptr;
+        }
+    }
+    return false;
+}
+
+bool StepAsyncSlide(double now) {
+    if (!g_asyncSlide.active) return false;
+    HWND hWnd = g_asyncSlide.wnd;
+    if (!hWnd || !IsWindow(hWnd) || g_unloading) {
+        g_asyncSlide.active = false;
+        g_slidingTaskbar = nullptr;
+        g_slidingHides = false;
+        return false;
+    }
+    const double t = g_asyncSlide.duration > 0.0
+                         ? std::min((now - g_asyncSlide.begin) / g_asyncSlide.duration, 1.0)
+                         : 1.0;
+    const double p = t >= 1.0 ? 1.0
+                   : g_asyncSlide.show ? SpringOut(t) : EaseInOutCubic(t);
+    const int left = LerpInt(g_asyncSlide.start.left, g_asyncSlide.target.left, p);
+    const int top = LerpInt(g_asyncSlide.start.top, g_asyncSlide.target.top, p);
+    const RECT step{
+        left, top,
+        left + LerpInt(g_asyncSlide.start.right - g_asyncSlide.start.left,
+                       g_asyncSlide.target.right - g_asyncSlide.target.left, p),
+        top + LerpInt(g_asyncSlide.start.bottom - g_asyncSlide.start.top,
+                      g_asyncSlide.target.bottom - g_asyncSlide.target.top, p)};
+    g_slidingTaskbar = hWnd;
+    g_slidingHides = !g_asyncSlide.show;
+    ClipSlideStep(hWnd, &step);
+    SetWindowPos(hWnd, nullptr, step.left, step.top,
+                 step.right - step.left, step.bottom - step.top,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+    ClipSlideStep(hWnd, nullptr);
+    if (t >= 1.0) {
+        g_asyncSlide.active = false;
+        g_slidingTaskbar = nullptr;
+        g_slidingHides = false;
+        if (TaskbarSeeThrough()) {
+            PaintTaskbarClear(hWnd);
+            RedrawWindow(hWnd, nullptr, nullptr,
+                         RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+        }
+        ClipSlideStep(hWnd, nullptr);
+        return false;
+    }
+    return true;
+}
 
 // Slides the window from where it is to `target`, one step per display frame,
 // timed by the clock so a slow frame doesn't slow the whole animation down.
@@ -17268,6 +17438,12 @@ void WINAPI TrayUI_SlideWindow_Hook(void* pThis,
         TrayUI_SlideWindow_Original(pThis, hWnd, rect, monitor, show, animate);
         return;
     }
+    // In Dock over apps mode (without autoHide), keep the floating dock visible
+    // over maximized/normal apps and only allow hiding for fullscreen apps.
+    if (!show && DockOverlayPinnedVisible() &&
+        !(g_settings.fullscreenGuard && IsFullscreenAppOnMonitor(hWnd))) {
+        return;
+    }
     // (Usually stopped earlier, see CTaskBand_UnhideTray_Hook.)
     if (show && KeepsDownForAttention(hWnd)) {
         LogKeptDown();
@@ -17309,6 +17485,11 @@ void WINAPI TrayUI_SlideWindow_Hook(void* pThis,
     const bool quietlyShown = hWnd == g_quietShownWnd;
     EndQuietShow(hWnd);
     if (!animate || g_unloading || (!show && quietlyShown)) {
+        if (g_asyncSlide.active && g_asyncSlide.wnd == hWnd) {
+            g_asyncSlide.active = false;
+            g_slidingTaskbar = nullptr;
+            g_slidingHides = false;
+        }
         // A show at once with the user not reaching for the dock waits a
         // moment, cut to nothing (see kQuietShowDelayMs).
         if (show && !animate && !g_unloading && IsDock() &&
@@ -17324,12 +17505,49 @@ void WINAPI TrayUI_SlideWindow_Hook(void* pThis,
         return;
     }
 
+    const int durationMs =
+        AnimationMs(show ? g_settings.showDuration : g_settings.hideDuration);
+    if (durationMs > 0 && CanAsyncSlide(hWnd)) {
+        if (g_asyncSlide.active && g_asyncSlide.wnd == hWnd &&
+            g_asyncSlide.show == show && EqualRect(&g_asyncSlide.target, &target)) {
+            return;
+        }
+        RECT start{};
+        if (GetWindowRect(hWnd, &start) && !EqualRect(&start, &target)) {
+            if (!show && TaskbarSeeThrough()) {
+                PaintTaskbarClear(hWnd);
+            }
+            // Let Windows update its internal shown/hidden state immediately
+            // while holding the HWND at `start`, then animate slide + icon
+            // magnification together on CompositionTarget::Rendering vsync.
+            g_slidingTaskbar = hWnd;
+            g_slidingHides = !show;
+            g_redirectSlideRect = start;
+            g_redirectSlideOriginal = true;
+            TrayUI_SlideWindow_Original(pThis, hWnd, rect, monitor, show, false);
+            g_redirectSlideOriginal = false;
+
+            g_asyncSlide.active = true;
+            g_asyncSlide.wnd = hWnd;
+            g_asyncSlide.start = start;
+            g_asyncSlide.target = target;
+            g_asyncSlide.begin = NowSeconds();
+            g_asyncSlide.duration = durationMs / 1000.0;
+            g_asyncSlide.show = show;
+            ClipSlideStep(hWnd, &start);
+            StartRendering();
+            return;
+        }
+    }
+
+    if (g_asyncSlide.active && g_asyncSlide.wnd == hWnd) {
+        g_asyncSlide.active = false;
+        g_slidingTaskbar = nullptr;
+        g_slidingHides = false;
+    }
     // The window is moved by the mod's own animation, then the taskbar
     // finishes the move without its animation, which keeps its state right.
-    SlideTo(hWnd, target,
-            AnimationMs(show ? g_settings.showDuration
-                             : g_settings.hideDuration),
-            show);
+    SlideTo(hWnd, target, durationMs, show);
     TrayUI_SlideWindow_Original(pThis, hWnd, rect, monitor, show, false);
     // Still cut down to its apps, or to its monitor (the taskbar's own move
     // drops a region), and to its strip once it's hidden.
@@ -17467,7 +17685,7 @@ constexpr UINT kTaskbarWayBatchMs = 200;
 constexpr UINT kTaskbarWayHideMs = 50;
 
 bool TaskbarWayWatched() {
-    return g_settings.hideWhen > 0 &&
+    return (g_settings.hideWhen > 0 || DockOverlayPinnedVisible()) &&
            (SlidesItself() || AppsTaskbarEffects()) && g_taskbarAutoHides &&
            !g_unloading;
 }
@@ -17476,6 +17694,9 @@ bool TaskbarWayWatched() {
 // 1), or over where it shows (2, maximized ones too); a full-screen app
 // always.
 bool WindowInTaskbarWay(HWND taskbar) {
+    if (DockOverlayPinnedVisible()) {
+        return g_settings.fullscreenGuard && IsFullscreenAppOnMonitor(taskbar);
+    }
     // (This taskbar's own dock, not the main one's.)
     DockScope scope(taskbar);
     const HMONITOR monitor = TaskbarMonitor(taskbar);
@@ -18880,6 +19101,13 @@ LRESULT CALLBACK TaskbarSubclassProc(HWND hWnd,
         if (IsDock()) {
             GrowTaskbarWindow(hWnd, pos);
         }
+        if (g_redirectSlideOriginal && hWnd == g_slidingTaskbar) {
+            pos->x = g_redirectSlideRect.left;
+            pos->y = g_redirectSlideRect.top;
+            pos->cx = g_redirectSlideRect.right - g_redirectSlideRect.left;
+            pos->cy = g_redirectSlideRect.bottom - g_redirectSlideRect.top;
+            pos->flags &= ~(SWP_NOMOVE | SWP_NOSIZE);
+        }
         bool goesUnder = askedTop;
         if (!(pos->flags & SWP_NOZORDER)) {
             const HWND after = pos->hwndInsertAfter;
@@ -18952,11 +19180,13 @@ LRESULT CALLBACK TaskbarSubclassProc(HWND hWnd,
         ScheduleTaskbarHide(hWnd, 50);
         return result;
     }
-    // Up on the desktop (hiding.hideWhen): its hide timer stopped while
-    // nothing is in its way (or it fires again and again), and started again
-    // once a window is (see CheckTaskbarWay).
-    if (uMsg == WM_TIMER && wParam == kHideTimerId && TaskbarWayWatched() &&
-        !WindowInTaskbarWay(hWnd)) {
+    // Up on the desktop (hiding.hideWhen) or pinned over apps (DockOverlay):
+    // its hide timer stopped while nothing is in its way, and started again
+    // once a window (or fullscreen app) is (see CheckTaskbarWay).
+    if (uMsg == WM_TIMER && wParam == kHideTimerId &&
+        ((DockOverlayPinnedVisible() &&
+          !(g_settings.fullscreenGuard && IsFullscreenAppOnMonitor(hWnd))) ||
+         (TaskbarWayWatched() && !WindowInTaskbarWay(hWnd)))) {
         KillTimer(hWnd, kHideTimerId);
         return 0;
     }
@@ -19625,19 +19855,263 @@ bool IsTaskbarHidden(HWND hTaskbarWnd, const RECT& monitorRect) {
     return (visible.bottom - visible.top) < (rect.bottom - rect.top) / 2;
 }
 
+constexpr WCHAR kEdgeStripClassName[] = L"WindhawkMacDockEdgeColorStrip";
+
+COLORREF ExtractDockAppAccentColor(const std::wstring& appId) {
+    constexpr int kSz = 16;
+    HBITMAP bmp = LoadAppIconBitmap(nullptr, appId, kSz);
+    if (!bmp) {
+        return RGB(205, 214, 226);
+    }
+    BYTE px[kSz * kSz * 4]{};
+    const bool ok = ReadBitmapPixels(bmp, kSz, kSz, px);
+    DeleteObject(bmp);
+    if (!ok) {
+        return RGB(205, 214, 226);
+    }
+    double rSum = 0.0, gSum = 0.0, bSum = 0.0, wSum = 0.0;
+    for (int i = 0; i < kSz * kSz; ++i) {
+        const BYTE a = px[i * 4 + 3];
+        if (a < 80) continue;
+        const float af = a / 255.0f;
+        // Unpremultiply safely
+        const float b = std::clamp((px[i * 4 + 0] / 255.0f) / af, 0.0f, 1.0f);
+        const float g = std::clamp((px[i * 4 + 1] / 255.0f) / af, 0.0f, 1.0f);
+        const float r = std::clamp((px[i * 4 + 2] / 255.0f) / af, 0.0f, 1.0f);
+        const float mx = std::max({r, g, b});
+        const float mn = std::min({r, g, b});
+        const float sat = mx > 0.02f ? (mx - mn) / mx : 0.0f;
+        const float lum = 0.299f * r + 0.587f * g + 0.114f * b;
+        if (lum < 0.08f || (sat < 0.08f && lum > 0.92f)) continue;
+        const double wt = (0.12 + sat * sat * 4.5) * af;
+        rSum += r * wt;
+        gSum += g * wt;
+        bSum += b * wt;
+        wSum += wt;
+    }
+    if (wSum <= 0.01) {
+        return RGB(205, 214, 226);
+    }
+    float r = (float)(rSum / wSum);
+    float g = (float)(gSum / wSum);
+    float b = (float)(bSum / wSum);
+    const float mx = std::max({r, g, b, 0.001f});
+    if (mx < 0.72f) {
+        const float boost = 0.88f / mx;
+        r = std::clamp(r * boost, 0.0f, 1.0f);
+        g = std::clamp(g * boost, 0.0f, 1.0f);
+        b = std::clamp(b * boost, 0.0f, 1.0f);
+    }
+    return RGB((int)std::lround(r * 255.0f),
+               (int)std::lround(g * 255.0f),
+               (int)std::lround(b * 255.0f));
+}
+
+HWND CreateEdgeColorStripWindow() {
+    static std::atomic<bool> registered{false};
+    if (!registered.exchange(true)) {
+        WNDCLASSEXW wc{sizeof(wc)};
+        wc.lpfnWndProc = DefWindowProcW;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = kEdgeStripClassName;
+        RegisterClassExW(&wc);
+    }
+    return CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW |
+            WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+        kEdgeStripClassName, L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr,
+        GetModuleHandleW(nullptr), nullptr);
+}
+
+bool RenderEdgeColorStrip(
+    HWND stripWnd,
+    const RECT& monRect,
+    UINT dpi,
+    const std::vector<DockIconEntry>& icons,
+    std::unordered_map<std::wstring, COLORREF>& colorCache) {
+    if (!stripWnd || icons.empty()) return false;
+    const float scale = dpi / 96.0f;
+    const float barH = std::max(2.0f, (float)std::clamp(g_settings.edgeColorStripHeight, 2, 12) * scale);
+    const float bottomPad = std::max(1.0f, std::round(1.0f * scale));
+    const int stripH = std::max(4, (int)std::ceil(barH + bottomPad + 1.0f));
+    const float barRad = barH * 0.5f;
+    const float barY0 = (float)stripH - barH - bottomPad;
+    const float barCy = barY0 + barH * 0.5f;
+
+    int minX = (int)monRect.right;
+    int maxX = (int)monRect.left;
+    struct Dash {
+        float x0, x1;
+        COLORREF rgb;
+        float alpha;
+    };
+    std::vector<Dash> dashes;
+    dashes.reserve(icons.size());
+    for (const auto& ic : icons) {
+        const float dw = std::clamp(
+            (ic.widthPx > 0 ? (float)ic.widthPx * 0.62f : 22.0f * scale),
+            14.0f * scale, 34.0f * scale);
+        const float x0 = (float)ic.centerX - dw * 0.5f;
+        const float x1 = (float)ic.centerX + dw * 0.5f;
+        minX = std::min(minX, (int)std::floor(x0) - 2);
+        maxX = std::max(maxX, (int)std::ceil(x1) + 2);
+        auto it = colorCache.find(ic.appId);
+        COLORREF rgb;
+        if (it != colorCache.end()) {
+            rgb = it->second;
+        } else {
+            if (colorCache.size() >= 128) colorCache.clear();
+            rgb = ExtractDockAppAccentColor(ic.appId);
+            colorCache.emplace(ic.appId, rgb);
+        }
+        dashes.push_back({x0, x1, rgb, ic.open ? 0.90f : 0.42f});
+    }
+    minX = std::max(minX, (int)monRect.left);
+    maxX = std::min(maxX, (int)monRect.right);
+    const int stripW = maxX - minX;
+    if (stripW <= 4) return false;
+
+    void* bits = nullptr;
+    HDC screen = GetDC(nullptr);
+    HDC mem = CreateCompatibleDC(screen);
+    HBITMAP dib = CreateTopDownDib(screen, stripW, stripH, &bits);
+    if (!mem || !dib || !bits) {
+        if (dib) DeleteObject(dib);
+        if (mem) DeleteDC(mem);
+        ReleaseDC(nullptr, screen);
+        return false;
+    }
+    ZeroMemory(bits, (size_t)stripW * stripH * 4);
+    auto* px = static_cast<BYTE*>(bits);
+
+    for (const auto& d : dashes) {
+        const float lx0 = d.x0 - (float)minX;
+        const float lx1 = d.x1 - (float)minX;
+        const float halfW = std::max(barRad, (lx1 - lx0) * 0.5f);
+        const float cx = (lx0 + lx1) * 0.5f;
+        const float flatHalf = std::max(0.0f, halfW - barRad);
+        const int ix0 = std::max(0, (int)std::floor(lx0) - 1);
+        const int ix1 = std::min(stripW - 1, (int)std::ceil(lx1) + 1);
+        const float cr = GetRValue(d.rgb);
+        const float cg = GetGValue(d.rgb);
+        const float cb = GetBValue(d.rgb);
+        for (int y = 0; y < stripH; ++y) {
+            const float dy = std::fabs(((float)y + 0.5f) - barCy);
+            for (int x = ix0; x <= ix1; ++x) {
+                const float dx = std::max(0.0f, std::fabs(((float)x + 0.5f) - cx) - flatHalf);
+                const float dist = std::hypot(dx, dy) - barRad;
+                const float cov = std::clamp(0.5f - dist, 0.0f, 1.0f);
+                if (cov <= 0.004f) continue;
+                const float a = std::clamp(cov * d.alpha, 0.0f, 1.0f);
+                const size_t idx = ((size_t)y * stripW + (size_t)x) * 4;
+                const float inv = 1.0f - a;
+                px[idx + 0] = (BYTE)std::clamp(cb * a + px[idx + 0] * inv, 0.0f, 255.0f);
+                px[idx + 1] = (BYTE)std::clamp(cg * a + px[idx + 1] * inv, 0.0f, 255.0f);
+                px[idx + 2] = (BYTE)std::clamp(cr * a + px[idx + 2] * inv, 0.0f, 255.0f);
+                px[idx + 3] = (BYTE)std::clamp(a * 255.0f + px[idx + 3] * inv, 0.0f, 255.0f);
+            }
+        }
+    }
+
+    HGDIOBJ old = SelectObject(mem, dib);
+    POINT dst{minX, (int)monRect.bottom - stripH};
+    SIZE sz{stripW, stripH};
+    POINT src{0, 0};
+    BLENDFUNCTION bf{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+    const BOOL updated = UpdateLayeredWindow(
+        stripWnd, screen, &dst, &sz, mem, &src, 0, &bf, ULW_ALPHA);
+    SelectObject(mem, old);
+    DeleteObject(dib);
+    DeleteDC(mem);
+    ReleaseDC(nullptr, screen);
+    if (updated) {
+        SetWindowPos(stripWnd, HWND_TOPMOST, dst.x, dst.y, sz.cx, sz.cy,
+                     SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+    return updated != FALSE;
+}
+
 DWORD WINAPI EdgeThreadProc(LPVOID) {
     ULONGLONG atEdgeSince = 0;
     ULONGLONG lastRequest = 0;
-    // Where the mouse was last time (see g_edgeCapture).
+    // Where the mouse was last time (see g_edgeCapture & approachReveal).
     HMONITOR lastMonitor = nullptr;
+    POINT prevPt{};
+    ULONGLONG prevTime = 0;
+
+    // Optional bottom color-coded micro strip while the dock is hidden.
+    HWND stripWnd = nullptr;
+    bool stripShown = false;
+    uint64_t stripDrawnRev = 0;
+    RECT stripDrawnMon{};
+    std::unordered_map<std::wstring, COLORREF> stripColorCache;
+    auto hideStrip = [&]() {
+        if (stripShown && stripWnd) {
+            ShowWindow(stripWnd, SW_HIDE);
+            stripShown = false;
+        }
+    };
 
     DWORD wait = kEdgeIdlePollMs;
     while (WaitForSingleObject(g_edgeStopEvent, wait) == WAIT_TIMEOUT) {
+        if (stripWnd) {
+            MSG msg{};
+            while (PeekMessageW(&msg, stripWnd, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
         wait = kEdgeIdlePollMs;
+        const ULONGLONG now = GetTickCount64();
+
+        // Sync color-coded micro indicator strip on the main dock monitor.
+        if (g_settings.edgeColorStrip && IsDock() && g_taskbarAutoHides &&
+            !g_unloading) {
+            HWND mainTb = FindCurrentProcessTaskbarWnd();
+            MONITORINFO mainMon{sizeof(mainMon)};
+            const bool wantStrip =
+                mainTb && GetMonitorInfo(TaskbarMonitor(mainTb), &mainMon) &&
+                IsTaskbarHidden(mainTb, mainMon.rcMonitor) &&
+                !(g_settings.fullscreenGuard &&
+                  IsFullscreenAppOnMonitor(mainTb));
+            if (wantStrip) {
+                const uint64_t curRev =
+                    g_dockIconCentersRev.load(std::memory_order_acquire);
+                if (!stripShown || curRev != stripDrawnRev ||
+                    !EqualRect(&mainMon.rcMonitor, &stripDrawnMon)) {
+                    if (!stripWnd) stripWnd = CreateEdgeColorStripWindow();
+                    std::vector<DockIconEntry> icons;
+                    AcquireSRWLockShared(&g_dockIconCentersLock);
+                    icons = g_dockIconCenters;
+                    ReleaseSRWLockShared(&g_dockIconCentersLock);
+                    if (!icons.empty() &&
+                        RenderEdgeColorStrip(stripWnd, mainMon.rcMonitor,
+                                             MonitorDpi(TaskbarMonitor(mainTb)),
+                                             icons, stripColorCache)) {
+                        stripShown = true;
+                        stripDrawnRev = curRev;
+                        stripDrawnMon = mainMon.rcMonitor;
+                    } else {
+                        hideStrip();
+                    }
+                }
+            } else {
+                hideStrip();
+            }
+        } else {
+            hideStrip();
+        }
+
         POINT pt;
         if (!GetCursorPos(&pt)) {
+            prevTime = 0;
             continue;
         }
+        const POINT lastPt = prevPt;
+        const ULONGLONG lastSampleAt = prevTime;
+        prevPt = pt;
+        prevTime = now;
+
         HMONITOR monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
         MONITORINFO info{sizeof(info)};
         if (!GetMonitorInfo(monitor, &info)) {
@@ -19653,6 +20127,7 @@ DWORD WINAPI EdgeThreadProc(LPVOID) {
         }
         g_edgeCapture = above;
         lastMonitor = monitor;
+        bool approachTriggered = false;
         if (above) {
             wait = kEdgePollMs;
             monitor = above;
@@ -19661,34 +20136,73 @@ DWORD WINAPI EdgeThreadProc(LPVOID) {
                 continue;
             }
         } else {
-            if (pt.y >= info.rcMonitor.bottom - kEdgeNearPixels) {
+            const UINT dpiX = MonitorDpi(monitor);
+            const int nearPx = g_settings.approachReveal
+                                   ? std::max(kEdgeNearPixels,
+                                              MulDiv(120, dpiX, 96))
+                                   : kEdgeNearPixels;
+            if (pt.y >= info.rcMonitor.bottom - nearPx) {
                 wait = kEdgePollMs;
             }
-            const UINT dpiX = MonitorDpi(monitor);
-            if (pt.y < info.rcMonitor.bottom -
-                           EdgeStripPixels(pt.x, info.rcMonitor.bottom,
-                                           dpiX)) {
-                atEdgeSince = 0;
-                continue;
+
+            // Approach / Velocity Pre-Reveal: when diving briskly downward
+            // toward the bottom dock zone (without holding mouse buttons),
+            // reveal early so the user lands directly on the target app in one
+            // continuous sweep.
+            if (g_settings.approachReveal &&
+                (IsDock() || IsTransparentTaskbar()) &&
+                lastSampleAt > 0 && now > lastSampleAt &&
+                (now - lastSampleAt) <= 160 &&
+                (now - lastRequest) >= kEdgeRetryMs &&
+                GetKeyState(VK_LBUTTON) >= 0 && GetKeyState(VK_RBUTTON) >= 0) {
+                const int approachPx = MulDiv(68, dpiX, 96);
+                if (pt.y >= info.rcMonitor.bottom - approachPx &&
+                    pt.y < info.rcMonitor.bottom) {
+                    const int dy = pt.y - lastPt.y;
+                    const int dx = std::abs(pt.x - lastPt.x);
+                    const double vy = (double)dy / (double)(now - lastSampleAt);
+                    const double scaleF = dpiX / 96.0;
+                    if (dy >= (int)std::lround(10.0 * scaleF) &&
+                        vy >= 0.45 * scaleF && dy >= (int)(dx * 0.45)) {
+                        int appsLeft = 0, appsRight = 0;
+                        const int padX = MulDiv(64, dpiX, 96);
+                        const bool inSpan =
+                            !GetAppsArea(monitor, &appsLeft, &appsRight) ||
+                            (pt.x >= appsLeft - padX &&
+                             pt.x <= appsRight + padX);
+                        if (inSpan) {
+                            approachTriggered = true;
+                        }
+                    }
+                }
             }
-            // The transparent taskbar: only under its apps (that monitor's);
-            // the dock, under its icons (see ClipDockWindow).
-            int appsLeft = 0;
-            int appsRight = 0;
-            if ((IsTransparentTaskbar() || IsDock()) &&
-                GetAppsArea(monitor, &appsLeft, &appsRight) &&
-                (pt.x < appsLeft || pt.x >= appsRight)) {
-                atEdgeSince = 0;
-                continue;
+
+            if (!approachTriggered) {
+                if (pt.y < info.rcMonitor.bottom -
+                               EdgeStripPixels(pt.x, info.rcMonitor.bottom,
+                                               dpiX)) {
+                    atEdgeSince = 0;
+                    continue;
+                }
+                // The transparent taskbar: only under its apps (that monitor's);
+                // the dock, under its icons (see ClipDockWindow).
+                int appsLeft = 0;
+                int appsRight = 0;
+                if ((IsTransparentTaskbar() || IsDock()) &&
+                    GetAppsArea(monitor, &appsLeft, &appsRight) &&
+                    (pt.x < appsLeft || pt.x >= appsRight)) {
+                    atEdgeSince = 0;
+                    continue;
+                }
             }
         }
 
-        const ULONGLONG now = GetTickCount64();
         if (!atEdgeSince) {
             atEdgeSince = now;
         }
-        if (now - atEdgeSince < (ULONGLONG)g_settings.showDelay ||
-            now - lastRequest < kEdgeRetryMs) {
+        if (!approachTriggered &&
+            (now - atEdgeSince < (ULONGLONG)g_settings.showDelay ||
+             now - lastRequest < kEdgeRetryMs)) {
             continue;
         }
 
@@ -19699,14 +20213,18 @@ DWORD WINAPI EdgeThreadProc(LPVOID) {
             continue;
         }
 
+        hideStrip();
         // The same message the taskbar's own "show" timer sends; asked again
         // (still hidden), as the mod shows it (see g_edgeUnhideMessage).
-        if (lastRequest >= atEdgeSince) {
+        if (approachTriggered || lastRequest >= atEdgeSince) {
             PostMessage(hTaskbarWnd, g_edgeUnhideMessage, 0, 0);
         } else {
             PostMessage(hTaskbarWnd, WM_TIMER, kUnhideTimerId, 0);
         }
         lastRequest = now;
+    }
+    if (stripWnd) {
+        DestroyWindow(stripWnd);
     }
     return 0;
 }
@@ -22402,6 +22920,61 @@ bool IsAppInFront(const AttentionRequest& request) {
            GetWindowAppId(foreground) == request.appId;
 }
 
+bool LookupDockIconCenterX(HWND app, const std::wstring& appId, int* outX) {
+    std::vector<std::wstring> keys;
+    auto pushKey = [&](std::wstring k) {
+        if (k.empty()) return;
+        k = WithoutGroupingSuffix(std::move(k));
+        if (!k.empty()) keys.push_back(std::move(k));
+    };
+    pushKey(appId);
+    if (app && IsWindow(app)) {
+        pushKey(TaskbarAppIdOfWindow(app));
+        pushKey(GetWindowAppId(app));
+        pushKey(WindowAppKey(app));
+    }
+    if (keys.empty()) return false;
+
+    auto baseExe = [](const std::wstring& s) -> std::wstring {
+        const size_t sl = s.find_last_of(L"\\/");
+        std::wstring tail = (sl == std::wstring::npos) ? s : s.substr(sl + 1);
+        const size_t bang = tail.find(L'!');
+        if (bang != std::wstring::npos) tail.resize(bang);
+        return tail;
+    };
+
+    AcquireSRWLockShared(&g_dockIconCentersLock);
+    bool found = false;
+    for (const auto& k : keys) {
+        for (const auto& entry : g_dockIconCenters) {
+            const std::wstring clean = WithoutGroupingSuffix(entry.appId);
+            if (_wcsicmp(clean.c_str(), k.c_str()) == 0) {
+                if (outX) *outX = entry.centerX;
+                found = true;
+                break;
+            }
+        }
+        if (found) break;
+    }
+    if (!found) {
+        for (const auto& k : keys) {
+            const std::wstring kBase = baseExe(k);
+            if (kBase.size() < 4) continue;
+            for (const auto& entry : g_dockIconCenters) {
+                const std::wstring eBase = baseExe(WithoutGroupingSuffix(entry.appId));
+                if (!eBase.empty() && _wcsicmp(eBase.c_str(), kBase.c_str()) == 0) {
+                    if (outX) *outX = entry.centerX;
+                    found = true;
+                    break;
+                }
+            }
+            if (found) break;
+        }
+    }
+    ReleaseSRWLockShared(&g_dockIconCentersLock);
+    return found;
+}
+
 // Shows the app's icon peeking out and bouncing, then hides it. Returns false
 // if the thread should quit.
 bool RunAttentionIcon(HWND window, const AttentionRequest& request) {
@@ -22430,22 +23003,38 @@ bool RunAttentionIcon(HWND window, const AttentionRequest& request) {
         return true;
     }
 
-    // Above the app's button, measured by the taskbar when the app started
-    // asking for attention. That can come a little after this.
-    const double asked = NowSeconds();
-    int centerX = (monitor.rcMonitor.left + monitor.rcMonitor.right) / 2;
-    for (int i = 0; i < 30; i++) {
-        if (g_attentionButtonTime >= asked - 1.0) {
-            centerX = g_attentionButtonX;
-            break;
-        }
-        Sleep(10);
-    }
-
     const UINT dpi = GetDpiForWindow(taskbar);
     const int iconSize = MulDiv(kAttentionIconSize, dpi, 96);
     const int bounceHeight = MulDiv(kAttentionBounceHeight, dpi, 96);
     const int restGap = MulDiv(kAttentionRestGap, dpi, 96);
+
+    // Position horizontally: either centered on screen, or above the app's own
+    // icon on the dock (default) using the live dock icon cache first and
+    // RecordAttentionButton as fallback.
+    int centerX = (monitor.rcMonitor.left + monitor.rcMonitor.right) / 2;
+    if (g_settings.attentionPosition == AttentionPosition::App) {
+        int foundX = 0;
+        if (LookupDockIconCenterX(app, request.appId, &foundX)) {
+            centerX = foundX;
+        } else {
+            const double asked = NowSeconds();
+            for (int i = 0; i < 30; i++) {
+                if (LookupDockIconCenterX(app, request.appId, &foundX)) {
+                    centerX = foundX;
+                    break;
+                }
+                if (g_attentionButtonTime >= asked - 1.0) {
+                    centerX = g_attentionButtonX;
+                    break;
+                }
+                Sleep(10);
+            }
+        }
+        const int half = iconSize / 2;
+        centerX = std::clamp(centerX,
+                             (int)monitor.rcMonitor.left + half,
+                             (int)monitor.rcMonitor.right - half);
+    }
 
     HBITMAP icon = LoadAppIconBitmap(app, request.appId, iconSize);
     if (!icon) {
@@ -41886,6 +42475,7 @@ enum class IslandPref {
     CollapseDelay,
     DynamicPillDateFormat,
     DynamicPillFullscreen,
+    DynamicPillFullscreenPopups,
     TopBarToggleStyle,
     DynamicPillHideTimeout,
 };
@@ -42643,6 +43233,9 @@ const IslandPrefInfo kIslandPrefs[] = {
     {IslandPref::DynamicPillFullscreen, L"islandDynamicPillFullscreen", 0xE740,
      L"Show Dynamic Island in fullscreen & games",
      L"Mostrar Dynamic Island em tela cheia e jogos"},
+    {IslandPref::DynamicPillFullscreenPopups, L"islandDynamicPillFullscreenPopups", 0xE7E7,
+     L"Show Dynamic Island popups in fullscreen & games",
+     L"Mostrar popups da Dynamic Island em tela cheia e jogos"},
     {IslandPref::TopBarToggleStyle, L"islandTopBarToggleStyle", 0xE70D,
      L"Extend Island toggle style",
      L"Estilo do botão do Extend Island"},
@@ -44313,7 +44906,7 @@ int ChoiceCount(int id) {
         case kChoiceDynamicPillDateFormat:
             return 5;
         case kChoiceTopBarToggleStyle:
-            return 3;
+            return 4;
         case kChoiceQuickStripGrid:
             return (int)std::size(kQuickStripGridPresets);
         case kChoiceBannerTime:
@@ -44520,10 +45113,11 @@ std::wstring ChoiceOption(int id, int index) {
                 default: return Tr(L"Hidden (Time only)", L"Oculto (Só hora)");
             }
         case kChoiceTopBarToggleStyle:
-            switch (std::clamp(index, 0, 2)) {
+            switch (std::clamp(index, 0, 3)) {
                 case 0: return Tr(L"Detached button", L"Botão externo");
                 case 1: return Tr(L"Ghost icon (top-right)", L"Ícone fantasma (topo direito)");
-                default: return Tr(L"Right rail (above dots)", L"Barra direita (acima dos pontos)");
+                case 2: return Tr(L"Right rail (above dots)", L"Barra direita (acima dos pontos)");
+                default: return Tr(L"Embedded in Time & Quick Panel", L"Embutido em Hora e Painel Rápido");
             }
         case kChoiceQuickStripGrid:
             return kQuickStripGridPresets[std::clamp(
@@ -45012,9 +45606,12 @@ bool ChoiceDisabled(int id) {
         case kChoiceQuickStripGrid:
             return false;
         case kChoiceCollapsedPillMode:
-        case kChoiceCollapsedPillPos:
         case kChoiceDynamicPillDateFormat:
             return !g_settings.islandDefaultPanel || !g_settings.islandCollapsedPill;
+        case kChoiceCollapsedPillPos:
+            return !g_settings.islandDefaultPanel ||
+                   !g_settings.islandCollapsedPill ||
+                   g_settings.islandFreeDrag;
         case kChoiceCollapsedPillExpand:
             return !g_settings.islandDefaultPanel ||
                    !g_settings.islandCollapsedPill ||
@@ -47543,6 +48140,8 @@ class ControlPanel : public Panel {
                  pref == IslandPref::DefaultPanelStayOpen) &&
                 (!g_settings.islandDefaultPanel ||
                  !g_settings.islandCollapsedPill)) ||
+               (pref == IslandPref::DynamicPillFullscreenPopups &&
+                !g_settings.islandDefaultPanel) ||
                ((pref == IslandPref::BarClear ||
                  pref == IslandPref::BarClearDesktop) &&
                 (GetIslandPref(IslandPref::Bar) != 1 ||
@@ -48718,8 +49317,8 @@ class ControlPanel : public Panel {
         D2D1_RECT_F down{};
         D2D1_RECT_F toggle{};
     };
-    std::array<CarouselTabRowRects, 7> m_carouselTabRows{};
-    std::array<CarouselTabRowRects, 8> m_dpItemRows{};
+    std::array<CarouselTabRowRects, 8> m_carouselTabRows{};
+    std::array<CarouselTabRowRects, 9> m_dpItemRows{};
     struct OverlayStackRowRects {
         D2D1_RECT_F card{};
         D2D1_RECT_F dec{};
@@ -48932,6 +49531,21 @@ class ControlPanel : public Panel {
 
 class NotificationPanel : public Panel {
    public:
+    struct GlanceItem {
+        long long id = 0;
+        std::wstring appId;
+        std::wstring appName;
+        std::wstring title;
+        std::wstring text;
+    };
+    std::vector<GlanceItem> GlanceItems(int maxCount = 12,
+                                        bool forceReload = false);
+    bool OpenGlanceItem(long long id);
+    void DismissGlanceItem(long long id);
+    void DismissGlanceApp(const std::wstring& appId);
+    void ClearAllGlance();
+    static void MarkGlanceDirty() { ++s_glanceSerial; }
+
     // An app's notifications were seen (it came to the front): cleared here.
     void ClearApp(const std::wstring& appId);
     // A notification deleted from the pill's banner (its "x"): gone from the
@@ -48983,6 +49597,7 @@ class NotificationPanel : public Panel {
     // Called while open, to show new notifications (after cards sliding
     // away are gone).
     void Refresh() {
+        ++s_glanceSerial;
         if (IsOpen()) {
             if (!m_clearAllPending &&
                 std::none_of(
@@ -49023,6 +49638,7 @@ class NotificationPanel : public Panel {
     bool OnMouseMove(POINT pt) override;
     bool OnMouseLeave() override;
     bool OnMouseUp(POINT pt) override;
+    bool OnOtherButton(UINT msg, POINT pt) override;
     bool OnWheel(int delta) override;
     void OnDestroy() override {
         m_missedLayer = nullptr;
@@ -49149,6 +49765,9 @@ class NotificationPanel : public Panel {
         return key.substr(0, kDismissKeyMax);
     }
     static inline bool m_clearedLoaded = false;
+    static inline uint64_t s_glanceSerial = 1;
+    uint64_t m_glanceLoadedSerial = 0;
+    double m_glanceLoadedAt = -100.0;
     bool m_doNotDisturb = false;
     Hit m_hover;
     // The cards, in the list's coordinates (0 at its top), the room the list
@@ -58989,8 +59608,26 @@ Located LocateMe(double* latitude, double* longitude) {
 DWORD WINAPI WeatherThreadProc(LPVOID parameter) {
     std::unique_ptr<WeatherRequest> request((WeatherRequest*)parameter);
     WeatherPlace place = request->place;
+    const std::wstring language =
+        std::wstring(kTextLanguageCodes[(int)IslandTextLanguage()])
+            .substr(0, 2);
+    auto reverseGeocode = [&](double lat, double lon) -> std::wstring {
+        WCHAR revUrl[256];
+        swprintf_s(revUrl,
+                   L"https://api.bigdatacloud.net/data/reverse-geocode-client?"
+                   L"latitude=%.4f&longitude=%.4f&localityLanguage=%s",
+                   lat, lon, language.c_str());
+        Json rev;
+        if (HttpsGetJson(revUrl, &rev) && rev.type == Json::Type::Object) {
+            if (!rev[L"city"].string.empty()) return rev[L"city"].string;
+            if (!rev[L"principalSubdivision"].string.empty())
+                return rev[L"principalSubdivision"].string;
+            if (!rev[L"locality"].string.empty()) return rev[L"locality"].string;
+        }
+        return {};
+    };
     if (request->locate) {
-        const Located located = LocateMe(&place.latitude, &place.longitude);
+        Located located = LocateMe(&place.latitude, &place.longitude);
         if (g_weatherStop) {
             return 0;
         }
@@ -59003,6 +59640,26 @@ DWORD WINAPI WeatherThreadProc(LPVOID parameter) {
             PostMessage(request->notify, WM_APP_WEATHER, 3, 0);
             return 0;
         }
+        std::wstring resolvedName;
+        if (located == Located::NotFound) {
+            // Desktop PCs without Wi-Fi/GPS positioning often get NotFound from
+            // WinRT Geolocator even when location is allowed: fall back to IP
+            // geolocation before treating as missed.
+            Json ipGeo;
+            if (HttpsGetJson(L"https://ipwho.is/", &ipGeo) &&
+                ipGeo.type == Json::Type::Object &&
+                ipGeo[L"success"].type == Json::Type::Bool &&
+                ipGeo[L"success"].boolean &&
+                ipGeo[L"latitude"].type == Json::Type::Number &&
+                ipGeo[L"longitude"].type == Json::Type::Number) {
+                place.latitude = ipGeo[L"latitude"].Number();
+                place.longitude = ipGeo[L"longitude"].Number();
+                resolvedName = !ipGeo[L"city"].string.empty()
+                                   ? ipGeo[L"city"].string
+                                   : ipGeo[L"region"].string;
+                located = Located::Found;
+            }
+        }
         if (located == Located::NotFound) {
             // Kept chosen: asked again later (see OnWeather's 4); after a
             // few misses, the city typed (in `place`) meanwhile.
@@ -59014,15 +59671,16 @@ DWORD WINAPI WeatherThreadProc(LPVOID parameter) {
             IslandLog(L"Location not found again: the city typed meanwhile");
         } else {
             g_weatherLocateMisses = 0;
-            place.name = Tr(L"My location");
+            if (resolvedName.empty()) {
+                resolvedName = reverseGeocode(place.latitude, place.longitude);
+            }
+            place.name = !resolvedName.empty() ? std::move(resolvedName)
+                                               : std::wstring(Tr(L"My location"));
         }
     } else if (!request->search.empty()) {
         Json found;
         // (In the island's language, so cities are found by their names
         // there.)
-        const std::wstring language =
-            std::wstring(kTextLanguageCodes[(int)IslandTextLanguage()])
-                .substr(0, 2);
         if (!HttpsGetJson(
                 L"https://geocoding-api.open-meteo.com/v1/search?count=1&"
                 L"format=json&language=" +
@@ -59072,6 +59730,16 @@ DWORD WINAPI WeatherThreadProc(LPVOID parameter) {
     data.valid = true;
     data.imperial = imperial;
     data.city = place.name;
+    if (request->locate &&
+        (data.city.empty() || data.city == Tr(L"My location"))) {
+        const std::wstring tz = forecast[L"timezone"].string;
+        const size_t slash = tz.find_last_of(L'/');
+        if (slash != std::wstring::npos && slash + 1 < tz.size()) {
+            std::wstring tzCity = tz.substr(slash + 1);
+            std::replace(tzCity.begin(), tzCity.end(), L'_', L' ');
+            if (!tzCity.empty()) data.city = std::move(tzCity);
+        }
+    }
     const Json& now = forecast[L"current"];
     data.temperature = now[L"temperature_2m"].Number();
     data.feelsLike = now[L"apparent_temperature"].Number();
@@ -76991,27 +77659,35 @@ struct DynamicPillFeed {
     bool camActive = false;
     std::wstring privacyApp;
     bool hasNotification = false;
+    // Active dashboard tab & compact summaries for Mirror tab collapsed mode.
+    int activeCarouselTab = 0;
+    int fileTrayCount = 0;
+    int clipboardCount = 0;
+    std::wstring btSummary;
+    int quickStripCount = 0;
 };
 
-// Dynamic Pill priority ordering & visibility (8 items; highest enabled & active item wins).
-constexpr int kDynamicPillItems = 8;
-constexpr int kDpItemPrivacy  = 0;
-constexpr int kDpItemTimer    = 1;
-constexpr int kDpItemTransfer = 2;
-constexpr int kDpItemMedia    = 3;
-constexpr int kDpItemClock    = 4;
-constexpr int kDpItemBattery  = 5;
-constexpr int kDpItemWeather  = 6;
-constexpr int kDpItemSystem   = 7;
-constexpr int kDpAllMask      = (1 << kDynamicPillItems) - 1;
-// Default ON: Privacy, Timer, Transfer, Media, Clock (Battery/Weather/System OFF -> 0% idle CPU).
-constexpr int kDpDefaultMask  = (1 << kDpItemPrivacy) | (1 << kDpItemTimer) |
-                                (1 << kDpItemTransfer) | (1 << kDpItemMedia) |
-                                (1 << kDpItemClock);
+// Dynamic Pill priority ordering & visibility (9 items; highest enabled & active item wins).
+constexpr int kDynamicPillItems = 9;
+constexpr int kDpItemPrivacy   = 0;
+constexpr int kDpItemTimer     = 1;
+constexpr int kDpItemTransfer  = 2;
+constexpr int kDpItemMedia     = 3;
+constexpr int kDpItemClock     = 4;
+constexpr int kDpItemBattery   = 5;
+constexpr int kDpItemWeather   = 6;
+constexpr int kDpItemSystem    = 7;
+constexpr int kDpItemActiveTab = 8;
+constexpr int kDpAllMask       = (1 << kDynamicPillItems) - 1;
+// Default ON: Privacy, Timer, Transfer, Media, Clock (Battery/Weather/System/ActiveTab OFF -> 0% idle CPU).
+constexpr int kDpDefaultMask   = (1 << kDpItemPrivacy) | (1 << kDpItemTimer) |
+                                 (1 << kDpItemTransfer) | (1 << kDpItemMedia) |
+                                 (1 << kDpItemClock);
 int g_dpItemMask = kDpDefaultMask;
 std::array<int, kDynamicPillItems> g_dpItemOrder = {
     kDpItemPrivacy, kDpItemTimer,   kDpItemTransfer, kDpItemMedia,
-    kDpItemClock,   kDpItemBattery, kDpItemWeather,  kDpItemSystem};
+    kDpItemClock,   kDpItemBattery, kDpItemWeather,  kDpItemSystem,
+    kDpItemActiveTab};
 bool g_dpItemsLoaded = false;
 
 void NotifyDynamicPillItemsChanged();
@@ -77025,7 +77701,6 @@ inline void LoadDynamicPillItemsConfig() {
         Wh_SetIntValue(L"islandDpItemMask", rawMask);
         Wh_SetIntValue(L"islandDpItemVer", 1);
     }
-    g_dpItemMask = (rawMask & kDpAllMask);
 
     WCHAR buf[32] = L"";
     Wh_GetStringValue(L"islandDpItemOrder", buf, ARRAYSIZE(buf));
@@ -77044,6 +77719,27 @@ inline void LoadDynamicPillItemsConfig() {
     for (int id = 0; id < kDynamicPillItems && n < kDynamicPillItems; ++id) {
         if (!seen[id]) parsed[n++] = id;
     }
+
+    // One-time v1 -> v2 migration: migrate legacy islandMirrorMode into
+    // kDpItemActiveTab at top priority so existing Mirror users keep exact behavior.
+    if (ver < 2) {
+        if (Wh_GetIntValue(L"islandMirrorMode", 0) != 0) {
+            rawMask |= (1 << kDpItemActiveTab);
+            for (int i = kDynamicPillItems - 1; i > 0; --i) {
+                if (parsed[i] == kDpItemActiveTab) {
+                    std::swap(parsed[i], parsed[i - 1]);
+                }
+            }
+            WCHAR outBuf[kDynamicPillItems + 1]{};
+            for (int i = 0; i < kDynamicPillItems; ++i) {
+                outBuf[i] = (WCHAR)(L'0' + parsed[i]);
+            }
+            Wh_SetStringValue(L"islandDpItemOrder", outBuf);
+        }
+        Wh_SetIntValue(L"islandDpItemMask", rawMask & kDpAllMask);
+        Wh_SetIntValue(L"islandDpItemVer", 2);
+    }
+    g_dpItemMask = (rawMask & kDpAllMask);
     g_dpItemOrder = parsed;
 }
 
@@ -77059,14 +77755,15 @@ inline bool IsDynamicPillItemEnabled(int itemId) {
 
 inline PCWSTR DynamicPillItemName(int itemId, bool english) {
     static const PCWSTR kNames[kDynamicPillItems][2] = {
-        {L"Privacy (Mic / Camera)", L"Privacidade (Mic / C\u00E2mera)"},
-        {L"Timer / Pomodoro",       L"Timer / Pomodoro"},
-        {L"Active transfers",       L"Transfer\u00EAncias ativas"},
-        {L"Now Playing (Media)",    L"Reproduzindo (M\u00EDdia)"},
-        {L"Clock & Date",           L"Rel\u00F3gio e data"},
-        {L"Battery",                L"Bateria"},
-        {L"Weather",                L"Clima"},
-        {L"System (CPU / RAM)",     L"Sistema (CPU / RAM)"},
+        {L"Privacy (Mic / Camera)",      L"Privacidade (Mic / C\u00E2mera)"},
+        {L"Timer / Pomodoro",            L"Timer / Pomodoro"},
+        {L"Active transfers",            L"Transfer\u00EAncias ativas"},
+        {L"Now Playing (Media)",         L"Reproduzindo (M\u00EDdia)"},
+        {L"Clock & Date",                L"Rel\u00F3gio e data"},
+        {L"Battery",                     L"Bateria"},
+        {L"Weather",                     L"Clima"},
+        {L"System (CPU / RAM)",          L"Sistema (CPU / RAM)"},
+        {L"Active Island tab (Mirror)",  L"Aba ativa da Island (Espelho)"},
     };
     const int i = std::clamp(itemId, 0, kDynamicPillItems - 1);
     return kNames[i][english ? 0 : 1];
@@ -77074,19 +77771,20 @@ inline PCWSTR DynamicPillItemName(int itemId, bool english) {
 
 inline WCHAR DynamicPillItemGlyph(int itemId) {
     static constexpr WCHAR kGlyphs[kDynamicPillItems] = {
-        0xE720, 0xE916, 0xE896, 0xE8D6, 0xE823, 0xE83F, 0xE753, 0xE9D9,
+        0xE720, 0xE916, 0xE896, 0xE8D6, 0xE823, 0xE83F, 0xE753, 0xE9D9, 0xE737,
     };
     return kGlyphs[std::clamp(itemId, 0, kDynamicPillItems - 1)];
 }
 
 inline void SaveDynamicPillItemsConfig() {
     Wh_SetIntValue(L"islandDpItemMask", g_dpItemMask & kDpAllMask);
-    Wh_SetIntValue(L"islandDpItemVer", 1);
+    Wh_SetIntValue(L"islandDpItemVer", 2);
     WCHAR buf[kDynamicPillItems + 1]{};
     for (int i = 0; i < kDynamicPillItems; ++i) {
         buf[i] = (WCHAR)(L'0' + std::clamp(g_dpItemOrder[i], 0, kDynamicPillItems - 1));
     }
     Wh_SetStringValue(L"islandDpItemOrder", buf);
+    SaveActiveProfileSoon();
     NotifyDynamicPillItemsChanged();
 }
 
@@ -77146,6 +77844,12 @@ class DynamicIslandPill {
         m_onArmHideTimer = std::move(onArmHideTimer);
     }
 
+    void SetDragCallbacks(std::function<void(double, double)> onMove,
+                          std::function<void(double, double)> onFinish) {
+        m_onDragMove = std::move(onMove);
+        m_onDragFinish = std::move(onFinish);
+    }
+
     void SetCallbacks(std::function<void()> onExpand,
                       std::function<void(int)> onWheel,
                       std::function<void()> onTogglePin,
@@ -77197,6 +77901,11 @@ class DynamicIslandPill {
                                           kDynamicPillSizeMin, kDynamicPillSizeMax) / 100.0f;
         m_scale = std::max(0.55f, m_baseScale * sizeMult);
     }
+    void PreparePlacement(bool freeDrag, double placeX, double placeY) {
+        m_placement.freeDrag = freeDrag;
+        m_placement.placeX = std::clamp(placeX, 0.0, 1.0);
+        m_placement.placeY = std::clamp(placeY, 0.0, 1.0);
+    }
     RECT PillScreenRect() const { return m_pillScreenRect; }
     RECT RestPillScreenRect() const {
         return (m_restPillScreenRect.right > m_restPillScreenRect.left &&
@@ -77227,11 +77936,19 @@ class DynamicIslandPill {
             StartIslandAnimation();
         }
     }
+    bool FreeDragActive() const { return m_placement.freeDrag; }
+    bool NearVerticalEdge() const {
+        return !m_placement.freeDrag || m_placement.placeY <= 0.05 || m_placement.placeY >= 0.95;
+    }
+    bool IsAtBottom() const {
+        return m_placement.freeDrag ? (m_placement.placeY > 0.5)
+                                    : (g_settings.islandCollapsedPillPos >= 3);
+    }
     bool CheckEdgeHideTimeout(double now) {
         const int timeout = std::clamp(g_settings.islandDynamicPillHideTimeout,
                                        kDynamicPillHideTimeoutMin,
                                        kDynamicPillHideTimeoutMax);
-        if (timeout <= 0) {
+        if (timeout <= 0 || !NearVerticalEdge()) {
             if (m_edgeTucked) {
                 m_edgeTucked = false;
                 m_drawnKey.clear();
@@ -77240,7 +77957,7 @@ class DynamicIslandPill {
             return false;
         }
         if (!m_baseWanted || !m_wanted || m_popupWanted || m_useStackAnchor ||
-            m_hovered || m_pressed) {
+            m_hovered || m_pressed || m_dragArmed || m_dragMoved) {
             return false;
         }
         if (m_edgeWakeAt <= 0.0) {
@@ -77257,15 +77974,36 @@ class DynamicIslandPill {
         }
         return false;
     }
+    D2D1_RECT_F ComputeFreeDragRestRect(float pw, float ph) const {
+        const int marginPx = std::clamp(g_settings.islandDynamicPillMargin,
+                                        kDynamicPillMarginMin, kDynamicPillMarginMax);
+        const float margin = std::round((float)marginPx * m_baseScale);
+        const float roomLeft = (float)m_workArea.left + margin;
+        const float roomTop = (float)m_workArea.top + margin;
+        const float roomW = std::max(0.0f, (float)(m_workArea.right - m_workArea.left) - margin * 2.0f - pw);
+        const float roomH = std::max(0.0f, (float)(m_workArea.bottom - m_workArea.top) - margin * 2.0f - ph);
+        const float left = roomLeft + (float)std::clamp(m_placement.placeX, 0.0, 1.0) * roomW;
+        const float top = roomTop + (float)std::clamp(m_placement.placeY, 0.0, 1.0) * roomH;
+        return {left, top, left + pw, top + ph};
+    }
+
     POINT AnchorCenterForExpanded(float scale) const {
         const RECT r = RestPillScreenRect();
         if (m_baseWanted && r.right > r.left && r.bottom > r.top) {
-            const bool bottom = g_settings.islandCollapsedPillPos >= 3;
+            const bool bottom = IsAtBottom();
             return {(r.left + r.right) / 2, bottom ? r.bottom : r.top};
+        }
+        if (m_placement.freeDrag && m_workArea.right > m_workArea.left &&
+            m_workArea.bottom > m_workArea.top) {
+            const float pw = (float)std::max(30.0, m_wSpring.value > 1.0 ? m_wSpring.value : (double)std::round(84.0f * m_scale));
+            const float ph = (float)std::max(24.0, m_hSpring.value > 1.0 ? m_hSpring.value : (double)std::round(34.0f * m_scale));
+            const D2D1_RECT_F rr = ComputeFreeDragRestRect(pw, ph);
+            const bool bottom = IsAtBottom();
+            return {(LONG)std::lround((rr.left + rr.right) * 0.5f),
+                    (LONG)std::lround(bottom ? rr.bottom : rr.top)};
         }
         return ComputeDefaultAnchor(m_workArea, scale);
     }
-    bool IsAtBottom() const { return g_settings.islandCollapsedPillPos >= 3; }
 
     static POINT ComputeDefaultAnchor(const RECT& work, float scale) {
         const int pos = std::clamp(g_settings.islandCollapsedPillPos, 0, 5);
@@ -77291,6 +78029,7 @@ class DynamicIslandPill {
         const bool wasWanted = m_wanted;
         const bool wasBaseWanted = m_baseWanted;
         const bool wasVisible = m_visible;
+        const bool wasStack = m_useStackAnchor;
         m_baseWanted = wanted && workValid;
         const bool standaloneActive = !m_baseWanted && m_popupWanted;
         m_wanted = (m_baseWanted || standaloneActive) && workValid;
@@ -77313,9 +78052,9 @@ class DynamicIslandPill {
             const SIZE stageSz{(LONG)std::ceil(340.0f * m_scale + pad * 2.0f),
                                (LONG)std::ceil(56.0f * m_scale + pad * 2.0f)};
             const int pos = std::clamp(g_settings.islandCollapsedPillPos, 0, 5);
-            const bool atBottom = (pos >= 3);
-            const bool atLeft = (pos == 1 || pos == 4);
-            const bool atRight = (pos == 2 || pos == 5);
+            const bool atBottom = IsAtBottom();
+            const bool atLeft = !m_placement.freeDrag && (pos == 1 || pos == 4);
+            const bool atRight = !m_placement.freeDrag && (pos == 2 || pos == 5);
             const auto [rx, ry] = ComputeRestStageOrigin();
             const auto [rw, rh] = ComputeTargetDims();
             const float rl = atLeft  ? pad
@@ -77331,7 +78070,7 @@ class DynamicIslandPill {
         if (m_baseWanted && !wasBaseWanted) {
             m_edgeTucked = false;
             m_edgeWakeAt = NowSeconds();
-            if (!wasVisible || m_visSpring.value < 0.15) {
+            if (!wasVisible || m_visSpring.value < 0.15 || wasStack) {
                 m_edgeHideSpring.Reset(0.0);
                 if (m_springsInit && workValid) {
                     const auto [rx, ry] = ComputeRestStageOrigin();
@@ -77598,6 +78337,7 @@ class DynamicIslandPill {
             (g_settings.islandCollapsedPillExpand == 0) || m_edgeTucked;
         const double hoverDelay = m_edgeTucked ? 0.055 : 0.095;
         if (m_baseWanted && m_wanted && m_hovered && allowHoverExpand &&
+            !m_dragArmed && !m_dragMoved &&
             m_hoverEnteredAt > 0.0 && !m_expandFired &&
             (now - m_hoverEnteredAt) >= hoverDelay) {
             m_expandFired = true;
@@ -77666,12 +78406,17 @@ class DynamicIslandPill {
         m_waveEnvSpring.target = (m_feed.mediaPresent && m_feed.mediaPlaying) ? 1.0 : 0.0;
         springMoving |= m_waveEnvSpring.Step(animDt, m_feed.mediaPlaying ? 260.0 : 180.0, 24.0);
 
-        // Smooth stage position glide when user changes islandCollapsedPillPos live.
+        // Smooth stage position glide when user changes position live (instant while dragging).
         const auto [tgtStageX, tgtStageY] = ComputeTargetStageOrigin();
-        m_stageXSpring.target = (double)tgtStageX;
-        m_stageYSpring.target = (double)tgtStageY;
-        springMoving |= m_stageXSpring.Step(animDt, 260.0, 26.0);
-        springMoving |= m_stageYSpring.Step(animDt, 260.0, 26.0);
+        if (m_dragMoved) {
+            m_stageXSpring.Reset((double)tgtStageX);
+            m_stageYSpring.Reset((double)tgtStageY);
+        } else {
+            m_stageXSpring.target = (double)tgtStageX;
+            m_stageYSpring.target = (double)tgtStageY;
+            springMoving |= m_stageXSpring.Step(animDt, 260.0, 26.0);
+            springMoving |= m_stageYSpring.Step(animDt, 260.0, 26.0);
+        }
 
         // Target pill dimensions: smoothly interpolate Base <-> Popup (and PrevPopup <-> CurPopup).
         const auto [baseW, baseH] = ComputeTargetDims();
@@ -77854,7 +78599,8 @@ class DynamicIslandPill {
             InflateRect(&hit, padX, padY);
             // Fitts's Law unified screen-edge activation zone: pushing the mouse
             // straight to the top/bottom edge over the pill (or tucked handle) always hits it.
-            if (m_workArea.bottom > m_workArea.top) {
+            // Skip edge stretching when free-dragged away from screen edges.
+            if (m_workArea.bottom > m_workArea.top && NearVerticalEdge()) {
                 if (m_baseWanted) {
                     const RECT rest = RestPillScreenRect();
                     if (rest.right > rest.left) {
@@ -77877,6 +78623,39 @@ class DynamicIslandPill {
             return PtInRect(&hit, pt) ? HTCLIENT : HTTRANSPARENT;
         }
         if (msg == WM_MOUSEMOVE) {
+            if (m_dragArmed && (wParam & MK_LBUTTON)) {
+                POINT cursor{};
+                GetCursorPos(&cursor);
+                const int threshold = (int)std::round(6.0f * m_scale);
+                if (!m_dragMoved &&
+                    (std::abs(cursor.x - m_dragFrom.x) > threshold ||
+                     std::abs(cursor.y - m_dragFrom.y) > threshold)) {
+                    m_dragMoved = true;
+                    m_pressed = false;
+                }
+                if (m_dragMoved) {
+                    const auto [pw, ph] = ComputeTargetDims();
+                    const int marginPx = std::clamp(g_settings.islandDynamicPillMargin,
+                                                    kDynamicPillMarginMin, kDynamicPillMarginMax);
+                    const float margin = std::round((float)marginPx * m_baseScale);
+                    const float roomLeft = (float)m_workArea.left + margin;
+                    const float roomTop = (float)m_workArea.top + margin;
+                    const float roomW = std::max(0.0f, (float)(m_workArea.right - m_workArea.left) - margin * 2.0f - pw);
+                    const float roomH = std::max(0.0f, (float)(m_workArea.bottom - m_workArea.top) - margin * 2.0f - ph);
+                    if (roomW > 0.0f) {
+                        m_placement.placeX = std::clamp(((float)(cursor.x - m_dragGrab.x) - roomLeft) / roomW, 0.0f, 1.0f);
+                    }
+                    if (roomH > 0.0f) {
+                        m_placement.placeY = std::clamp(((float)(cursor.y - m_dragGrab.y) - roomTop) / roomH, 0.0f, 1.0f);
+                    }
+                    const auto [sx, sy] = ComputeTargetStageOrigin();
+                    m_stageXSpring.Reset((double)sx);
+                    m_stageYSpring.Reset((double)sy);
+                    if (m_onDragMove) m_onDragMove(m_placement.placeX, m_placement.placeY);
+                    Render(NowSeconds());
+                    return 0;
+                }
+            }
             if (!m_tracking && m_hwnd) {
                 TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, m_hwnd, 0};
                 TrackMouseEvent(&tme);
@@ -77909,13 +78688,54 @@ class DynamicIslandPill {
         }
         if (msg == WM_LBUTTONDOWN) {
             m_pressed = true;
+            if (m_placement.freeDrag && m_baseWanted && !m_edgeTucked && m_hwnd) {
+                m_dragArmed = true;
+                m_dragMoved = false;
+                GetCursorPos(&m_dragFrom);
+                m_dragGrab = {m_dragFrom.x - m_pillScreenRect.left,
+                              m_dragFrom.y - m_pillScreenRect.top};
+                SetCapture(m_hwnd);
+            }
             StartIslandAnimation();
             return 0;
         }
         if (msg == WM_LBUTTONUP) {
-            const bool fire = m_pressed;
+            const bool wasArmed = m_dragArmed;
+            const bool wasMoved = m_dragMoved;
+            m_dragArmed = false;
+            m_dragMoved = false;
+            if (wasArmed && GetCapture() == m_hwnd) {
+                ReleaseCapture();
+            }
+            const bool fire = m_pressed && !wasMoved;
             m_pressed = false;
             StartIslandAnimation();
+            if (wasMoved) {
+                const auto [pw, ph] = ComputeTargetDims();
+                const int marginPx = std::clamp(g_settings.islandDynamicPillMargin,
+                                                kDynamicPillMarginMin, kDynamicPillMarginMax);
+                const float margin = std::round((float)marginPx * m_baseScale);
+                const float roomW = std::max(1.0f, (float)(m_workArea.right - m_workArea.left) - margin * 2.0f - pw);
+                const float roomH = std::max(1.0f, (float)(m_workArea.bottom - m_workArea.top) - margin * 2.0f - ph);
+                double sx = m_placement.placeX;
+                double sy = m_placement.placeY;
+                double best = 64.0 * m_baseScale;
+                for (double px : {0.0, 0.5, 1.0}) {
+                    for (double py : {0.0, 0.5, 1.0}) {
+                        const double d = std::hypot((m_placement.placeX - px) * roomW,
+                                                    (m_placement.placeY - py) * roomH);
+                        if (d < best) {
+                            best = d;
+                            sx = px;
+                            sy = py;
+                        }
+                    }
+                }
+                m_placement.placeX = sx;
+                m_placement.placeY = sy;
+                if (m_onDragFinish) m_onDragFinish(sx, sy);
+                return 0;
+            }
             if (fire) {
                 if (m_baseWanted) {
                     m_expandFired = true;
@@ -77929,9 +78749,15 @@ class DynamicIslandPill {
             return 0;
         }
         if (msg == WM_CAPTURECHANGED) {
+            const bool wasMoved = m_dragMoved;
+            m_dragArmed = false;
+            m_dragMoved = false;
             if (m_pressed) {
                 m_pressed = false;
                 StartIslandAnimation();
+            }
+            if (wasMoved && m_onDragFinish) {
+                m_onDragFinish(m_placement.placeX, m_placement.placeY);
             }
             return 0;
         }
@@ -78040,6 +78866,10 @@ class DynamicIslandPill {
         Timer,
         Transfer,
         Privacy,
+        FileTray,
+        Clipboard,
+        Bluetooth,
+        QuickStrip,
         Minimal,
     };
 
@@ -78048,7 +78878,8 @@ class DynamicIslandPill {
             return;
         }
         EnsureWindow();
-        const bool wasVisible = m_visible && m_visSpring.value > 0.02;
+        const bool wasVisible = m_visible && m_visSpring.value > 0.08;
+        const bool wasStack = m_useStackAnchor;
         m_wanted = true;
         if (!m_visible && m_hwnd) m_visible = true;
         if (!m_baseWanted) {
@@ -78066,10 +78897,12 @@ class DynamicIslandPill {
                 m_pressSpring.Reset(1.0);
                 m_hoverGlowSpring.Reset(0.0);
                 m_edgeHideSpring.Reset(0.0);
+                m_springsInit = true;
+            }
+            if (!wasVisible || !wasStack) {
                 const auto [tx, ty] = ComputeTargetStageOrigin();
                 m_stageXSpring.Reset((double)tx);
                 m_stageYSpring.Reset((double)ty);
-                m_springsInit = true;
             }
         } else {
             m_useStackAnchor = false;
@@ -78105,6 +78938,18 @@ class DynamicIslandPill {
                     break;
                 case kDpItemSystem:
                     return ResolvedMode::System;
+                case kDpItemActiveTab:
+                    switch (m_feed.activeCarouselTab) {
+                        case 0: return ResolvedMode::Media;
+                        case 1: return ResolvedMode::Transfer;
+                        case 2: return ResolvedMode::System;
+                        case 3: return ResolvedMode::FileTray;
+                        case 4: return ResolvedMode::Clipboard;
+                        case 5: return ResolvedMode::Bluetooth;
+                        case 6: return ResolvedMode::QuickStrip;
+                        case 7: return ResolvedMode::Clock;
+                        default: return ResolvedMode::Clock;
+                    }
                 default:
                     break;
             }
@@ -78293,12 +79138,16 @@ class DynamicIslandPill {
             (mode == ResolvedMode::Clock ? (m_feed.clockTime + L"|" + m_feed.clockDate)
              : mode == ResolvedMode::Media ? (std::to_wstring(m_feed.mediaPlaying ? 1 : 0) + L"|" + m_feed.mediaTitle)
              : mode == ResolvedMode::Timer ? m_feed.timerText
-             : mode == ResolvedMode::Transfer ? m_feed.transferText
+             : mode == ResolvedMode::Transfer ? (std::to_wstring(m_feed.transferActive ? 1 : 0) + L"|" + m_feed.transferText)
              : mode == ResolvedMode::Privacy ? m_feed.privacyApp
              : mode == ResolvedMode::Weather ? m_feed.weatherTemp
              : mode == ResolvedMode::System ? FormatSystemText()
              : mode == ResolvedMode::Battery ? std::to_wstring(m_feed.batteryPct)
-                                             : std::wstring());
+             : mode == ResolvedMode::FileTray ? std::to_wstring(m_feed.fileTrayCount)
+             : mode == ResolvedMode::Clipboard ? std::to_wstring(m_feed.clipboardCount)
+             : mode == ResolvedMode::Bluetooth ? m_feed.btSummary
+             : mode == ResolvedMode::QuickStrip ? std::to_wstring(m_feed.quickStripCount)
+                                                : std::wstring());
         if (mKey == m_cachedDimsKey && m_cachedTargetW > 0.0f && m_cachedTargetH > 0.0f) {
             return {m_cachedTargetW, m_cachedTargetH};
         }
@@ -78343,11 +79192,47 @@ class DynamicIslandPill {
                               pillH);
             }
             case ResolvedMode::Transfer: {
-                const std::wstring txt = m_feed.transferText.empty() ? L"Transfer" : m_feed.transferText;
+                const std::wstring txt =
+                    m_feed.transferActive
+                        ? (m_feed.transferText.empty() ? L"Transfer" : m_feed.transferText)
+                        : std::wstring(Tr(L"Transfers", L"Transfer\u00EAncias"));
                 const float tw = std::min(MeasureTextW(txt, m_valFmt.get(), pillH),
                                           std::round(96.0f * s));
                 return finish(std::clamp(std::round(34.0f * s) + tw + std::round(12.0f * s) + extra,
                                          pillH, std::round(180.0f * s)),
+                              pillH);
+            }
+            case ResolvedMode::FileTray: {
+                const std::wstring txt = FormatFileTrayText();
+                const float tw = std::min(MeasureTextW(txt, m_valFmt.get(), pillH),
+                                          std::round(104.0f * s));
+                return finish(std::clamp(std::round(30.0f * s) + tw + std::round(12.0f * s) + extra,
+                                         pillH, std::round(180.0f * s)),
+                              pillH);
+            }
+            case ResolvedMode::Clipboard: {
+                const std::wstring txt = FormatClipboardText();
+                const float tw = std::min(MeasureTextW(txt, m_valFmt.get(), pillH),
+                                          std::round(104.0f * s));
+                return finish(std::clamp(std::round(30.0f * s) + tw + std::round(12.0f * s) + extra,
+                                         pillH, std::round(180.0f * s)),
+                              pillH);
+            }
+            case ResolvedMode::Bluetooth: {
+                const std::wstring txt =
+                    m_feed.btSummary.empty() ? std::wstring(L"Bluetooth") : m_feed.btSummary;
+                const float tw = std::min(MeasureTextW(txt, m_valFmt.get(), pillH),
+                                          std::round(112.0f * s));
+                return finish(std::clamp(std::round(30.0f * s) + tw + std::round(12.0f * s) + extra,
+                                         pillH, std::round(188.0f * s)),
+                              pillH);
+            }
+            case ResolvedMode::QuickStrip: {
+                const std::wstring txt = L"QuickStrip";
+                const float tw = std::min(MeasureTextW(txt, m_valFmt.get(), pillH),
+                                          std::round(100.0f * s));
+                return finish(std::clamp(std::round(30.0f * s) + tw + std::round(12.0f * s) + extra,
+                                         pillH, std::round(176.0f * s)),
                               pillH);
             }
             case ResolvedMode::Privacy: {
@@ -78405,6 +79290,24 @@ class DynamicIslandPill {
         const int cpu = m_feed.cpuPct >= 0 ? m_feed.cpuPct : 0;
         const int ram = m_feed.ramPct >= 0 ? m_feed.ramPct : 0;
         return L"CPU " + std::to_wstring(cpu) + L"%  RAM " + std::to_wstring(ram) + L"%";
+    }
+
+    std::wstring FormatFileTrayText() const {
+        if (m_feed.fileTrayCount <= 0) {
+            return Tr(L"File Tray", L"Bandeja");
+        }
+        return std::to_wstring(m_feed.fileTrayCount) +
+               (m_feed.fileTrayCount == 1 ? Tr(L" file", L" arquivo")
+                                          : Tr(L" files", L" arquivos"));
+    }
+
+    std::wstring FormatClipboardText() const {
+        if (m_feed.clipboardCount <= 0) {
+            return Tr(L"Clipboard", L"Transfer\u00EAncia");
+        }
+        return std::to_wstring(m_feed.clipboardCount) +
+               (m_feed.clipboardCount == 1 ? Tr(L" clip", L" item")
+                                           : Tr(L" clips", L" itens"));
     }
 
     ID2D1Bitmap* EnsureDecodedBitmap(ID2D1RenderTarget* target,
@@ -78627,17 +79530,65 @@ class DynamicIslandPill {
 
         if (mode == ResolvedMode::Transfer) {
             const D2D1_COLOR_F blue = D2D1::ColorF(0.04f, 0.52f, 1.0f, 0.98f);
-            const float ringR = std::round(8.5f * s);
-            const D2D1_POINT_2F rc{pill.left + padX + ringR, cy};
-            const float prog = m_feed.transferProgress >= 0.0f
-                                   ? m_feed.transferProgress
-                                   : (float)std::fmod(now * 0.45, 1.0);
-            DrawProgressRing(target, brush, rc, ringR, prog, blue, std::max(1.8f, 2.2f * s));
-            const std::wstring txt = m_feed.transferText.empty() ? L"Transfer" : m_feed.transferText;
+            if (m_feed.transferActive) {
+                const float ringR = std::round(8.5f * s);
+                const D2D1_POINT_2F rc{pill.left + padX + ringR, cy};
+                const float prog = m_feed.transferProgress >= 0.0f
+                                       ? m_feed.transferProgress
+                                       : (float)std::fmod(now * 0.45, 1.0);
+                DrawProgressRing(target, brush, rc, ringR, prog, blue, std::max(1.8f, 2.2f * s));
+                const std::wstring txt = m_feed.transferText.empty() ? L"Transfer" : m_feed.transferText;
+                if (m_valFmt) {
+                    brush->SetColor(Fg(0.95f));
+                    target->DrawText(txt.c_str(), (UINT32)txt.size(), m_valFmt.get(),
+                                     {rc.x + ringR + std::round(10.0f * s), pill.top, rightLimit, pill.bottom},
+                                     brush);
+                }
+            } else {
+                const D2D1_RECT_F icoR{pill.left + padX, cy - std::round(9.0f * s),
+                                       pill.left + padX + std::round(16.0f * s), cy + std::round(9.0f * s)};
+                const WCHAR dl = 0xE896;
+                brush->SetColor(blue);
+                if (m_smallIconFmt) DrawGlyph(target, &dl, 1, m_smallIconFmt.get(), icoR, brush);
+                const std::wstring txt = Tr(L"Transfers", L"Transfer\u00EAncias");
+                if (m_valFmt) {
+                    brush->SetColor(Fg(0.94f));
+                    target->DrawText(txt.c_str(), (UINT32)txt.size(), m_valFmt.get(),
+                                     {icoR.right + std::round(6.0f * s), pill.top, rightLimit, pill.bottom},
+                                     brush);
+                }
+            }
+            return;
+        }
+
+        if (mode == ResolvedMode::FileTray || mode == ResolvedMode::Clipboard ||
+            mode == ResolvedMode::Bluetooth || mode == ResolvedMode::QuickStrip) {
+            const D2D1_RECT_F icoR{pill.left + padX, cy - std::round(9.0f * s),
+                                   pill.left + padX + std::round(16.0f * s), cy + std::round(9.0f * s)};
+            WCHAR glyph = 0xE7B8;
+            D2D1_COLOR_F icoCol = Accent(0.95f);
+            std::wstring txt;
+            if (mode == ResolvedMode::FileTray) {
+                glyph = 0xE7B8;
+                txt = FormatFileTrayText();
+            } else if (mode == ResolvedMode::Clipboard) {
+                glyph = 0xE77F;
+                txt = FormatClipboardText();
+            } else if (mode == ResolvedMode::Bluetooth) {
+                glyph = 0xE702;
+                icoCol = D2D1::ColorF(0.24f, 0.62f, 1.0f, 0.96f);
+                txt = m_feed.btSummary.empty() ? std::wstring(L"Bluetooth") : m_feed.btSummary;
+            } else {
+                glyph = 0xE945;
+                icoCol = D2D1::ColorF(1.0f, 0.72f, 0.14f, 0.96f);
+                txt = L"QuickStrip";
+            }
+            brush->SetColor(icoCol);
+            if (m_smallIconFmt) DrawGlyph(target, &glyph, 1, m_smallIconFmt.get(), icoR, brush);
             if (m_valFmt) {
-                brush->SetColor(Fg(0.95f));
+                brush->SetColor(Fg(0.94f));
                 target->DrawText(txt.c_str(), (UINT32)txt.size(), m_valFmt.get(),
-                                 {rc.x + ringR + std::round(10.0f * s), pill.top, rightLimit, pill.bottom},
+                                 {icoR.right + std::round(6.0f * s), pill.top, rightLimit, pill.bottom},
                                  brush);
             }
             return;
@@ -78977,12 +79928,25 @@ class DynamicIslandPill {
         const float pad = std::round(16.0f * s);
         const SIZE stageSz{(LONG)std::ceil(340.0f * s + pad * 2.0f),
                            (LONG)std::ceil(56.0f * s + pad * 2.0f)};
+        const int marginPx = std::clamp(g_settings.islandDynamicPillMargin,
+                                        kDynamicPillMarginMin, kDynamicPillMarginMax);
+        if (m_placement.freeDrag && m_workArea.right > m_workArea.left &&
+            m_workArea.bottom > m_workArea.top) {
+            const float pw = (float)std::max(30.0, m_wSpring.value > 1.0 ? m_wSpring.value : (double)std::round(84.0f * s));
+            const float ph = (float)std::max(24.0, m_hSpring.value > 1.0 ? m_hSpring.value : (double)std::round(34.0f * s));
+            const D2D1_RECT_F rr = ComputeFreeDragRestRect(pw, ph);
+            const float pillCx = (rr.left + rr.right) * 0.5f;
+            const bool atBottom = IsAtBottom();
+            const LONG stageX = (LONG)std::lround(pillCx - stageSz.cx * 0.5f);
+            const LONG stageY = atBottom
+                                    ? (LONG)std::lround(rr.bottom - (stageSz.cy - pad))
+                                    : (LONG)std::lround(rr.top - pad);
+            return {stageX, stageY};
+        }
         const int pos = std::clamp(g_settings.islandCollapsedPillPos, 0, 5);
         const bool atBottom = (pos >= 3);
         const bool atLeft = (pos == 1 || pos == 4);
         const bool atRight = (pos == 2 || pos == 5);
-        const int marginPx = std::clamp(g_settings.islandDynamicPillMargin,
-                                        kDynamicPillMarginMin, kDynamicPillMarginMax);
         const LONG edgeMarginY = (LONG)std::round((float)marginPx * m_baseScale);
         const LONG edgeMarginX = (LONG)std::round((float)std::max(10, marginPx + 6) * m_baseScale);
         LONG stageX = (m_workArea.left + m_workArea.right - stageSz.cx) / 2;
@@ -79027,8 +79991,8 @@ class DynamicIslandPill {
             m_hovered && !m_expandFired && !m_popupWanted &&
             g_settings.islandCollapsedPillExpand == 0 &&
             m_edgeHideSpring.value > 0.05;
-        if ((m_edgeTucked || holdEdgeForHover) && !m_popupWanted) {
-            const bool atBottom = (std::clamp(g_settings.islandCollapsedPillPos, 0, 5) >= 3);
+        if ((m_edgeTucked || holdEdgeForHover) && !m_popupWanted && NearVerticalEdge()) {
+            const bool atBottom = IsAtBottom();
             const LONG edgeY = atBottom
                                    ? (m_workArea.bottom - stageSz.cy + (LONG)pad)
                                    : (m_workArea.top - (LONG)pad);
@@ -79043,15 +80007,19 @@ class DynamicIslandPill {
         if (!m_hwnd || !m_visible) return;
         EnsureFormats();
         const float s = m_scale;
+        const float edgeBarOpacity =
+            std::clamp(g_settings.islandLineOpacity, kLineOpacityMin,
+                       kLineOpacityMax) /
+            100.0f;
         const float pad = std::round(16.0f * s);
         // Fixed stage size (Workspace 1 technique: zero window-resize jitter during morph!).
         const SIZE stageSz{(LONG)std::ceil(340.0f * s + pad * 2.0f),
                            (LONG)std::ceil(56.0f * s + pad * 2.0f)};
 
         const int pos = std::clamp(g_settings.islandCollapsedPillPos, 0, 5);
-        const bool atBottom = m_useStackAnchor ? m_stackUp : (pos >= 3);
-        const bool atLeft = !m_useStackAnchor && (pos == 1 || pos == 4);
-        const bool atRight = !m_useStackAnchor && (pos == 2 || pos == 5);
+        const bool atBottom = m_useStackAnchor ? m_stackUp : IsAtBottom();
+        const bool atLeft = !m_useStackAnchor && !m_placement.freeDrag && (pos == 1 || pos == 4);
+        const bool atRight = !m_useStackAnchor && !m_placement.freeDrag && (pos == 2 || pos == 5);
 
         const float curW = (float)std::max(30.0, m_wSpring.value);
         const float curH = (float)std::max(24.0, m_hSpring.value);
@@ -79122,6 +80090,7 @@ class DynamicIslandPill {
             std::to_wstring((int)std::lround(drawW * 4)) + L"x" +
             std::to_wstring((int)std::lround(drawH * 4)) + L"|" +
             std::to_wstring((int)std::lround(vis * 255)) + L"|" +
+            std::to_wstring((int)std::lround(edgeBarOpacity * 100)) + L"|" +
             std::to_wstring((int)std::lround(tuck * 255)) + L"|" +
             std::to_wstring((int)std::lround(hGlow * 100)) + L"|" +
             std::to_wstring((int)std::lround(pb * 255)) + L"|" +
@@ -79139,10 +80108,15 @@ class DynamicIslandPill {
             std::to_wstring(m_feed.camActive ? 1 : 0) + L"|" +
             m_feed.clockTime + L"|" + m_feed.clockDate + L"|" +
             m_feed.weatherTemp + L"|" + m_feed.timerText + L"|" +
-            m_feed.transferText + L"|" + m_feed.mediaTitle + L"|" +
+            std::to_wstring(m_feed.transferActive ? 1 : 0) + L"," + m_feed.transferText + L"|" +
+            m_feed.mediaTitle + L"|" +
             std::to_wstring(m_feed.mediaThumbSerial) + L"|" +
             std::to_wstring(m_feed.cpuPct) + L"," + std::to_wstring(m_feed.ramPct) + L"|" +
             std::to_wstring(m_feed.batteryPct) + L"," + std::to_wstring(m_feed.batteryCharging ? 1 : 0) + L"|" +
+            std::to_wstring(m_feed.activeCarouselTab) + L"," +
+            std::to_wstring(m_feed.fileTrayCount) + L"," +
+            std::to_wstring(m_feed.clipboardCount) + L"," +
+            std::to_wstring(m_feed.quickStripCount) + L"|" + m_feed.btSummary + L"|" +
             m_trackTitle + L"|" + std::to_wstring(m_trackThumbSerial) + L"|" +
             std::to_wstring(g_theme.light ? 1 : 0) + L"|" +
             std::to_wstring(LiquidGlassOn() ? 1 : 0) + L"|" +
@@ -79337,7 +80311,18 @@ class DynamicIslandPill {
             }
         }
 
-        const float endAlpha = vis * (1.0f - 0.62f * tuck + 0.25f * tuck * hGlow);
+        // The opacity option only applies to the bar tucked against the screen
+        // edge, not to the resting Dynamic Island itself.
+        const float edgeBarMix = smoothstep((tuck - 0.5f) / 0.5f);
+        const float edgeBarAlpha =
+            1.0f - edgeBarMix * (1.0f - edgeBarOpacity);
+        float endAlpha =
+            vis * (1.0f - 0.62f * tuck + 0.25f * tuck * hGlow) * edgeBarAlpha;
+        // Keep the hidden bar over its hit area: fully transparent pixels let
+        // the mouse through (as the minimized line's edge strip does).
+        if (vis > 0.005f && edgeBarMix > 0.01f && endAlpha < 1.0f / 255.0f) {
+            endAlpha = 1.0f / 255.0f;
+        }
         m_canvas.End(m_hwnd, stagePos, std::clamp(endAlpha, 0.0f, 1.0f));
         if (vis > 0.005f) {
             if (!IsWindowVisible(m_hwnd)) {
@@ -79383,6 +80368,10 @@ class DynamicIslandPill {
     bool m_useStackAnchor = false, m_stackUp = false;
     POINT m_stackAnchor{};
     bool m_hovered = false, m_pressed = false, m_tracking = false;
+    bool m_dragArmed = false, m_dragMoved = false;
+    POINT m_dragFrom{}, m_dragGrab{};
+    std::function<void(double, double)> m_onDragMove;
+    std::function<void(double, double)> m_onDragFinish;
     bool m_springsInit = false, m_expandFired = false;
     bool m_edgeTucked = false;
     double m_hoverEnteredAt = 0.0, m_lastAmbientAt = 0.0, m_edgeWakeAt = 0.0;
@@ -79391,6 +80380,12 @@ class DynamicIslandPill {
     DiSpring m_stageXSpring, m_stageYSpring, m_edgeHideSpring;
     ResolvedMode m_curMode = ResolvedMode::Clock;
     ResolvedMode m_prevMode = ResolvedMode::Clock;
+    struct PlacementState {
+        bool freeDrag = false;
+        double placeX = 0.5;
+        double placeY = 0.0;
+    };
+    PlacementState m_placement;
     RECT m_workArea{}, m_pillScreenRect{}, m_restPillScreenRect{};
     DynamicPillFeed m_feed;
     std::wstring m_drawnKey;
@@ -79458,10 +80453,10 @@ LRESULT CALLBACK DynamicPillWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
 // - Optional gentle spinning vinyl disc (22 deg/s while playing, 0 FPS when paused).
 ////////////////////////////////////////////////////////////////////////////////
 // Default Island Panel (Carousel) tab visibility & ordering configuration.
-constexpr int kCarouselTabs = 7;
+constexpr int kCarouselTabs = 8;
 constexpr int kCarouselAllMask = (1 << kCarouselTabs) - 1;
 int g_carouselTabMask = kCarouselAllMask;
-std::array<int, kCarouselTabs> g_carouselTabOrder = {0, 1, 2, 3, 4, 5, 6};
+std::array<int, kCarouselTabs> g_carouselTabOrder = {0, 1, 2, 3, 4, 5, 6, 7};
 
 void NotifyCarouselTabsChanged();
 
@@ -79499,6 +80494,7 @@ inline PCWSTR CarouselTabName(int tabId, bool english) {
         {L"Clipboard", L"\u00C1rea de Transfer\u00EAncia"},
         {L"Bluetooth", L"Bluetooth"},
         {L"QuickStrip", L"QuickStrip"},
+        {L"Time & Quick Panel", L"Hora e Painel R\u00E1pido"},
     };
     const int i = std::clamp(tabId, 0, kCarouselTabs - 1);
     return kNames[i][english ? 0 : 1];
@@ -79506,7 +80502,7 @@ inline PCWSTR CarouselTabName(int tabId, bool english) {
 
 inline WCHAR CarouselTabGlyph(int tabId) {
     static constexpr WCHAR kGlyphs[kCarouselTabs] = {
-        0xE8D6, 0xE896, 0xE950, 0xE7B8, 0xE77F, 0xE702, 0xE945,
+        0xE8D6, 0xE896, 0xE950, 0xE7B8, 0xE77F, 0xE702, 0xE945, 0xE823,
     };
     return kGlyphs[std::clamp(tabId, 0, kCarouselTabs - 1)];
 }
@@ -79520,6 +80516,13 @@ inline void LoadCarouselTabsConfig() {
         rawMask |= (1 << 6);
         Wh_SetIntValue(L"islandCarouselMask", rawMask & kCarouselAllMask);
         Wh_SetIntValue(L"islandCarouselVer", 2);
+    }
+    // One-time v2 (7-tab) -> v3 (8-tab) migration: enable Time & Quick Panel
+    // (bit 7) by default while preserving the user's toggles and order.
+    if (ver < 3) {
+        rawMask |= (1 << 7);
+        Wh_SetIntValue(L"islandCarouselMask", rawMask & kCarouselAllMask);
+        Wh_SetIntValue(L"islandCarouselVer", 3);
     }
     g_carouselTabMask = (rawMask & kCarouselAllMask);
     if (g_carouselTabMask == 0) g_carouselTabMask = kCarouselAllMask;
@@ -79549,12 +80552,13 @@ inline void SaveCarouselTabsConfig() {
         g_carouselTabMask = 1;
     }
     Wh_SetIntValue(L"islandCarouselMask", g_carouselTabMask & kCarouselAllMask);
-    Wh_SetIntValue(L"islandCarouselVer", 2);
+    Wh_SetIntValue(L"islandCarouselVer", 3);
     WCHAR buf[kCarouselTabs + 1]{};
     for (int i = 0; i < kCarouselTabs; ++i) {
         buf[i] = (WCHAR)(L'0' + std::clamp(g_carouselTabOrder[i], 0, kCarouselTabs - 1));
     }
     Wh_SetStringValue(L"islandCarouselOrder", buf);
+    SaveActiveProfileSoon();
     NotifyCarouselTabsChanged();
 }
 
@@ -79664,6 +80668,7 @@ inline void SaveOverlayStackConfig() {
                                            kOverlayStackSlots - 1));
     }
     Wh_SetStringValue(L"islandOverlayStackOrder", buf);
+    SaveActiveProfileSoon();
     NotifyOverlayStackChanged();
 }
 
@@ -80323,6 +81328,7 @@ inline void SaveQuickStripConfig() {
         blob += QuickStripEscape(sl.target);
     }
     SetStoredString(L"islandQuickStripSlots", blob.c_str());
+    SaveActiveProfileSoon();
     NotifyCarouselTabsChanged();
 }
 
@@ -80714,9 +81720,113 @@ void LaunchMediaApp(const std::wstring& appId);
 // blocks the caller.
 void OpenTaskManagerResourceView(int resource, int gpuIndex);
 
+enum class TimeQuickGroup : int {
+    Controls = 0,
+    Utilities = 1,
+    Tray = 2,
+    Settings = 3,
+};
+
+struct TimeQuickItem {
+    IslandItem item = IslandItem::None;
+    TimeQuickGroup group = TimeQuickGroup::Utilities;
+    std::wstring key;
+    std::wstring label;
+    std::wstring glyph;
+    std::wstring badge;
+    std::wstring topLine;
+    std::wstring botLine;
+    std::wstring appIconKey;
+    int dotCount = 0;
+    int colorRgb = -1;
+    int desktopsCount = 0;
+    int desktopsCurrent = 0;
+    bool textOnly = false;
+    bool isTray = false;
+    bool trayPinned = false;
+    bool isTrayToggle = false;
+    bool isApp = false;
+    bool isSettings = false;
+    bool active = false;
+    int action = -1;
+    TrayIcon trayIcon{};
+};
+
+enum class TimeQuickAction : int {
+    OpenCalendar = 0,
+    OpenWeather,
+    OpenBattery,
+    OpenPower,
+    OpenSettings,
+    OpenNetwork,
+    OpenBluetooth,
+    OpenNotifications,
+    OpenSound,
+    OpenDisplay,
+    ToggleMute,
+    SetVolume,
+    StepVolume,
+    SetBrightness,
+    StepBrightness,
+    OpenNotifApp,
+    DismissNotifApp,
+    ClearAllNotifs,
+};
+
+struct TimeQuickNotifApp {
+    std::wstring appId;
+    std::wstring appName;
+    std::wstring latestTitle;
+    std::wstring latestText;
+    int count = 0;
+};
+
+struct TimeQuickSnapshot {
+    std::wstring clockTime;
+    std::wstring clockDate;
+    bool privacyMic = false;
+    bool privacyCam = false;
+    bool hasUnread = false;
+
+    bool weatherValid = false;
+    WCHAR weatherGlyph = 0xE753;
+    std::wstring weatherTemp;
+    std::wstring weatherCity;
+
+    int batteryPct = -1;
+    bool batteryCharging = false;
+    bool batteryLow = false;
+    std::wstring batteryGlyph;
+
+    int volumePct = -1;
+    bool volumeMuted = false;
+    int brightnessPct = -1;
+
+    bool netOnline = false;
+    bool netWifi = false;
+    std::wstring netGlyph;
+    std::wstring netLabel;
+
+    bool btOn = false;
+    bool btConnected = false;
+    std::wstring btLabel;
+    std::wstring btDetail;
+
+    bool weatherOpen = false;
+    bool batteryOpen = false;
+    bool powerOpen = false;
+    bool netOpen = false;
+    bool btOpen = false;
+    bool notifOpen = false;
+
+    int totalNotifCount = 0;
+    std::vector<TimeQuickNotifApp> notifApps;
+    std::vector<TimeQuickItem> items;
+};
+
 class MediaPanel : public Panel, private DropTarget::Receiver {
    public:
-    static constexpr int kTabCount = 7;
+    static constexpr int kTabCount = 8;
     enum TabId {
         kTabMedia = 0,
         kTabTransfers = 1,
@@ -80725,10 +81835,32 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
         kTabClipboard = 4,
         kTabBluetooth = 5,
         kTabQuickStrip = 6,
+        kTabTimeQuick = 7,
     };
 
     void SetTabChangedCallback(std::function<void(int)> cb) {
         m_onTabChanged = std::move(cb);
+    }
+    void SetTimeQuickCallbacks(
+        std::function<TimeQuickSnapshot()> onQuery,
+        std::function<void(TimeQuickAction, int, const std::wstring&)> onAction,
+        std::function<void(const TimeQuickItem&)> onItemClick,
+        std::function<void(const std::wstring&, UINT)> onTrayMouse,
+        std::function<bool()> hasSecondaryPanelOpen) {
+        m_onQueryTimeQuick = std::move(onQuery);
+        m_onTimeQuickAction = std::move(onAction);
+        m_onTimeQuickItemClick = std::move(onItemClick);
+        m_onTimeQuickTrayMouse = std::move(onTrayMouse);
+        m_hasSecondaryPanelOpen = std::move(hasSecondaryPanelOpen);
+    }
+    void SetFreeDragCallbacks(std::function<bool()> canDrag,
+                              std::function<void(double, double)> onMove,
+                              std::function<void(double, double)> onFinish,
+                              std::function<RECT()> workArea) {
+        m_canFreeDrag = std::move(canDrag);
+        m_onFreeDragMove = std::move(onMove);
+        m_onFreeDragFinish = std::move(onFinish);
+        m_onFreeDragWorkArea = std::move(workArea);
     }
     void SetJumpPanelCallback(std::function<void(const std::wstring&)> cb) {
         m_onJumpPanel = std::move(cb);
@@ -80982,6 +82114,16 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
                 RefreshQuickStripStates();
                 PrefetchQuickStripFavicons();
             }
+        } else if (tabIdx == kTabTimeQuick) {
+            if (m_onQueryTimeQuick) {
+                m_tqSnap = m_onQueryTimeQuick();
+                const float maxX = TimeQuickMaxScrollX();
+                m_tqScrollTargetX = std::clamp(m_tqScrollTargetX, 0.0f, maxX);
+                m_tqScrollX = std::clamp(m_tqScrollX, 0.0f, maxX);
+                m_tqNotifScroll = std::clamp(
+                    m_tqNotifScroll, 0,
+                    std::max(0, (int)m_tqSnap.notifApps.size() - 5));
+            }
         }
     }
 
@@ -81008,7 +82150,8 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
     }
 
     bool NeedsSecondTick() const {
-        if (m_activeTab == kTabHardware || m_activeTab == kTabTransfers) {
+        if (m_activeTab == kTabHardware || m_activeTab == kTabTransfers ||
+            m_activeTab == kTabTimeQuick) {
             return true;
         }
         if (m_activeTab == kTabMedia) {
@@ -81054,7 +82197,17 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
                                       DWRITE_TEXT_ALIGNMENT_CENTER);
             m_emptyFmt = MakeFormat(L"Segoe UI Variable Text", DWRITE_FONT_WEIGHT_NORMAL, 12.5f * scale,
                                     DWRITE_TEXT_ALIGNMENT_CENTER);
-            for (auto* f : {m_smallFmt.get(), m_smallCenterFmt.get(), m_hwValFmt.get(), m_artistFmt.get(), m_albumFmt.get()}) {
+            m_clockBigFmt = MakeFormat(L"Segoe UI Variable Display", DWRITE_FONT_WEIGHT_SEMI_BOLD, 21.5f * scale,
+                                       DWRITE_TEXT_ALIGNMENT_LEADING);
+            m_clockHeroFmt = MakeFormat(L"Segoe UI Variable Display", DWRITE_FONT_WEIGHT_SEMI_BOLD, 25.0f * scale,
+                                        DWRITE_TEXT_ALIGNMENT_LEADING);
+            m_tqBoldSmallFmt = MakeFormat(L"Segoe UI Variable Text", DWRITE_FONT_WEIGHT_SEMI_BOLD, 10.5f * scale,
+                                          DWRITE_TEXT_ALIGNMENT_LEADING);
+            m_tqBadgeFmt = MakeFormat(L"Segoe UI Variable Small", DWRITE_FONT_WEIGHT_SEMI_BOLD, 9.0f * scale,
+                                      DWRITE_TEXT_ALIGNMENT_CENTER);
+            m_tqMiniFmt = MakeFormat(L"Segoe UI Variable Small", DWRITE_FONT_WEIGHT_SEMI_BOLD, 8.2f * scale,
+                                     DWRITE_TEXT_ALIGNMENT_CENTER);
+            for (auto* f : {m_smallFmt.get(), m_smallCenterFmt.get(), m_hwValFmt.get(), m_artistFmt.get(), m_albumFmt.get(), m_clockBigFmt.get(), m_clockHeroFmt.get(), m_tqBoldSmallFmt.get(), m_tqBadgeFmt.get(), m_tqMiniFmt.get()}) {
                 if (f) {
                     DWRITE_TRIMMING tr{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
                     f->SetTrimming(&tr, nullptr);
@@ -81064,6 +82217,8 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
             m_clipThumbs.clear();
             m_quickIcons.clear();
             m_quickFavicons.clear();
+            m_tqTrayBitmaps.clear();
+            m_tqAppIcons.clear();
         }
         m_snap = I1Modules::Media::GetSnapshot();
         m_rev = I1Modules::Media::Revision();
@@ -81119,6 +82274,10 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
         m_quickDragHover = -1;
         m_clipBarHover = false;
         m_clipBarDragging = false;
+        m_tqBarHover = false;
+        m_tqBarDragging = false;
+        m_launchingChild = false;
+        m_tqMenuKeepUntil = 0.0;
         m_drop.Register(m_hwnd, this);
         m_marqueeStart = NowSeconds();
         m_lastAnimAt = m_marqueeStart;
@@ -81154,6 +82313,14 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
         if (m_clipBarDragging && GetCapture() == m_hwnd) ReleaseCapture();
         m_clipBarDragging = false;
         m_clipBarHover = false;
+        if (m_tqBarDragging && GetCapture() == m_hwnd) ReleaseCapture();
+        m_tqBarDragging = false;
+        m_tqBarHover = false;
+        if (m_panelDragArmed && GetCapture() == m_hwnd) ReleaseCapture();
+        m_panelDragArmed = false;
+        m_panelDragMoved = false;
+        m_launchingChild = false;
+        m_tqMenuKeepUntil = 0.0;
         m_hoverArt = false;
         m_pressedBtn = -1;
         m_hoverBtn = -1;
@@ -81183,6 +82350,8 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
         m_clipThumbs.clear();
         m_quickFavicons.clear();
         m_shelfMetaCache.clear();
+        m_tqTrayBitmaps.clear();
+        m_tqAppIcons.clear();
     }
 
     void OnCaptureLost() override {
@@ -81191,6 +82360,9 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
         m_pressedArt = false;
         m_hoverArt = false;
         m_clipBarDragging = false;
+        m_tqBarDragging = false;
+        m_panelDragArmed = false;
+        m_panelDragMoved = false;
         m_pressedTopBar = false;
     }
 
@@ -81228,12 +82400,16 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
         m_quickIcons.clear();
         m_quickFavicons.clear();
         m_shelfMetaCache.clear();
+        m_tqTrayBitmaps.clear();
+        m_tqAppIcons.clear();
         m_hasArtAccent = false;
         m_hasPrevArtAccent = false;
     }
 
     bool StaysWhenDeactivated() const override {
-        return m_quickKeepOpen ||
+        return m_quickKeepOpen || m_launchingChild ||
+               (m_tqMenuKeepUntil > 0.0 && NowSeconds() < m_tqMenuKeepUntil) ||
+               (m_hasSecondaryPanelOpen && m_hasSecondaryPanelOpen()) ||
                (g_settings.islandDefaultPanel &&
                 (g_settings.islandDefaultPanelStayOpen ||
                  !g_settings.islandCollapsedPill));
@@ -81281,6 +82457,52 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
         if (msg == WM_RBUTTONUP && HasEmbeddedTopBarToggle() &&
             InRect(EmbeddedTopBarHitRect(), (float)pt.x, (float)pt.y)) {
             ShowEmbeddedTopBarMenu();
+            return false;
+        }
+        if (m_activeTab == kTabTimeQuick) {
+            int hdr = 0, row = -1;
+            bool rm = false;
+            HitSecondaryTab((float)pt.x, (float)pt.y, &hdr, &row, &rm);
+            // Right-click a notification app icon -> dismiss that app's notifications.
+            if (msg == WM_RBUTTONUP && hdr >= 20 && hdr < 25 && m_onTimeQuickAction) {
+                const int ni = m_tqNotifScroll + (hdr - 20);
+                if (ni >= 0 && ni < (int)m_tqSnap.notifApps.size()) {
+                    const std::wstring appId = m_tqSnap.notifApps[ni].appId;
+                    m_onTimeQuickAction(TimeQuickAction::DismissNotifApp, 0, appId);
+                    RefreshTabData(kTabTimeQuick);
+                    return true;
+                }
+            }
+            // Right-click / middle-click Volume tile -> toggle Mute.
+            if ((msg == WM_RBUTTONUP || msg == WM_MBUTTONUP) && hdr == 10 && m_onTimeQuickAction) {
+                m_onTimeQuickAction(TimeQuickAction::ToggleMute, 0, {});
+                RefreshTabData(kTabTimeQuick);
+                return true;
+            }
+            if (row >= 0 && row < (int)m_tqSnap.items.size()) {
+                const auto& it = m_tqSnap.items[row];
+                if (it.isTrayToggle && msg == WM_RBUTTONUP && m_onTimeQuickItemClick) {
+                    // Right-click on the Tray expand/collapse chevron opens TrayListPanel.
+                    const TimeQuickItem ov = it;
+                    m_launchingChild = true;
+                    m_onTimeQuickItemClick(ov);
+                    m_launchingChild = false;
+                    return true;
+                }
+                if (it.isTray && m_onTimeQuickTrayMouse &&
+                    (msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP ||
+                     msg == WM_MBUTTONUP)) {
+                    if (msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP) {
+                        m_tqMenuKeepUntil = NowSeconds() + 0.9;
+                    }
+                    m_onTimeQuickTrayMouse(it.key, msg);
+                    if (msg == WM_MBUTTONUP) {
+                        RefreshTabData(kTabTimeQuick);
+                        return true;
+                    }
+                    return false;
+                }
+            }
             return false;
         }
         if (m_activeTab != kTabQuickStrip) return false;
@@ -81421,6 +82643,15 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
             m_clipFlashId = 0;
             active = true;
         }
+        if (std::fabs(m_tqScrollTargetX - m_tqScrollX) > 0.25f) {
+            const float kTq = 1.0f - std::exp(-(float)step / 0.055f);
+            m_tqScrollX += (m_tqScrollTargetX - m_tqScrollX) * kTq;
+            if (std::fabs(m_tqScrollTargetX - m_tqScrollX) <= 0.35f) {
+                m_tqScrollX = m_tqScrollTargetX;
+            } else {
+                active = true;
+            }
+        }
         if (HasEmbeddedTopBarToggle()) {
             const float targetAng = (m_isTopBarOpen && m_isTopBarOpen()) ? 180.0f : 0.0f;
             const float targetHov = m_hoverTopBar ? 1.0f : 0.0f;
@@ -81465,6 +82696,14 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
             } else if (m_activeTab == kTabBluetooth && I1Modules::Bluetooth::Revision() != m_btRev) {
                 m_btDevices = I1Modules::Bluetooth::Snapshot();
                 m_btRev = I1Modules::Bluetooth::Revision();
+            } else if (m_activeTab == kTabTimeQuick && m_onQueryTimeQuick) {
+                m_tqSnap = m_onQueryTimeQuick();
+                const float maxX = TimeQuickMaxScrollX();
+                m_tqScrollTargetX = std::clamp(m_tqScrollTargetX, 0.0f, maxX);
+                m_tqScrollX = std::clamp(m_tqScrollX, 0.0f, maxX);
+                m_tqNotifScroll = std::clamp(
+                    m_tqNotifScroll, 0,
+                    std::max(0, (int)m_tqSnap.notifApps.size() - 5));
             }
         }
 
@@ -81555,6 +82794,28 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
         if (m_clipBarDragging) {
             UpdateClipScrollFromY(y);
             return true;
+        }
+        if (m_panelDragArmed) {
+            POINT cursor{};
+            GetCursorPos(&cursor);
+            const int threshold = (int)std::round(6.0f * s);
+            if (!m_panelDragMoved &&
+                (std::abs(cursor.x - m_panelDragFrom.x) > threshold ||
+                 std::abs(cursor.y - m_panelDragFrom.y) > threshold)) {
+                m_panelDragMoved = true;
+            }
+            if (m_panelDragMoved && m_onFreeDragMove && m_onFreeDragWorkArea) {
+                const RECT work = m_onFreeDragWorkArea();
+                const float margin = std::round((float)std::clamp(g_settings.islandDynamicPillMargin,
+                                                                  kDynamicPillMarginMin,
+                                                                  kDynamicPillMarginMax) * s);
+                const float roomW = std::max(1.0f, (float)(work.right - work.left) - margin * 2.0f - (float)m_size.cx);
+                const float roomH = std::max(1.0f, (float)(work.bottom - work.top) - margin * 2.0f - (float)m_size.cy);
+                m_panelDragPlaceX = std::clamp(((float)(cursor.x - m_panelDragGrab.x) - ((float)work.left + margin)) / roomW, 0.0f, 1.0f);
+                m_panelDragPlaceY = std::clamp(((float)(cursor.y - m_panelDragGrab.y) - ((float)work.top + margin)) / roomH, 0.0f, 1.0f);
+                m_onFreeDragMove(m_panelDragPlaceX, m_panelDragPlaceY);
+                return true;
+            }
         }
         // QuickStrip drag-to-reorder: pass the threshold, then track the
         // hovered cell under the drag cursor for visual feedback.
@@ -81674,7 +82935,7 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
         const bool had = (m_hoverBtn >= 0 || m_hoverScrub || m_hoverVol ||
                           m_hoverTitle || m_hoverDot >= 0 || m_hoverRow >= 0 ||
                           m_hoverRowRemove || m_hoverHdrBtn != 0 || m_hoverArt ||
-                          m_clipBarHover || hadTop);
+                          m_clipBarHover || m_tqBarHover || hadTop);
         m_hoverBtn = -1;
         m_hoverDot = -1;
         m_hoverRow = -1;
@@ -81685,6 +82946,7 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
         m_hoverArt = false;
         m_hoverVol = false;
         m_clipBarHover = false;
+        m_tqBarHover = false;
         m_hoverTopBar = false;
         m_pressedTopBar = false;
         if (hadArt || hadTop) StartIslandAnimation();
@@ -81781,6 +83043,15 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
                 }
             }
         }
+        if (m_canFreeDrag && m_canFreeDrag() && m_hwnd) {
+            m_panelDragArmed = true;
+            m_panelDragMoved = false;
+            GetCursorPos(&m_panelDragFrom);
+            m_panelDragGrab = {m_panelDragFrom.x - m_position.x,
+                               m_panelDragFrom.y - m_position.y};
+            SetCapture(m_hwnd);
+            return true;
+        }
         return false;
     }
 
@@ -81807,6 +83078,38 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
             if (GetCapture() == m_hwnd) ReleaseCapture();
             m_clipBarDragging = false;
             return true;
+        }
+        if (m_panelDragArmed) {
+            const bool moved = m_panelDragMoved;
+            m_panelDragArmed = false;
+            m_panelDragMoved = false;
+            if (GetCapture() == m_hwnd) ReleaseCapture();
+            if (moved) {
+                if (m_onFreeDragFinish && m_onFreeDragWorkArea) {
+                    const RECT work = m_onFreeDragWorkArea();
+                    const float margin = std::round((float)std::clamp(g_settings.islandDynamicPillMargin,
+                                                                      kDynamicPillMarginMin,
+                                                                      kDynamicPillMarginMax) * m_scale);
+                    const float roomW = std::max(1.0f, (float)(work.right - work.left) - margin * 2.0f - (float)m_size.cx);
+                    const float roomH = std::max(1.0f, (float)(work.bottom - work.top) - margin * 2.0f - (float)m_size.cy);
+                    double sx = m_panelDragPlaceX;
+                    double sy = m_panelDragPlaceY;
+                    double best = 64.0 * m_scale;
+                    for (double px : {0.0, 0.5, 1.0}) {
+                        for (double py : {0.0, 0.5, 1.0}) {
+                            const double d = std::hypot((m_panelDragPlaceX - px) * roomW,
+                                                        (m_panelDragPlaceY - py) * roomH);
+                            if (d < best) {
+                                best = d;
+                                sx = px;
+                                sy = py;
+                            }
+                        }
+                    }
+                    m_onFreeDragFinish(sx, sy);
+                }
+                return true;
+            }
         }
         // QuickStrip drag-to-reorder: commit the swap on release, or fall
         // through to a normal click when no drag threshold was passed.
@@ -81912,6 +83215,55 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
                     m_artWheelAccum = 0;
                 }
                 return true;
+            }
+        }
+        // In Time & Quick Panel:
+        // - Wheel over Volume / Brightness slider adjusts it directly.
+        // - Wheel over Live Notifications card scrolls notifications when > 3.
+        // - Wheel over the Bottom Tray/Extend strip scrolls horizontally when overflowing.
+        // - Elsewhere switches carousel tabs.
+        if (m_activeTab == kTabTimeQuick && !m_tabAnimating && m_hoverDot < 0 && m_hwnd) {
+            POINT pt{};
+            if (GetCursorPos(&pt) && ScreenToClient(m_hwnd, &pt)) {
+                const float fx = (float)(pt.x - m_contentOffset.x);
+                const float fy = (float)(pt.y - m_contentOffset.y);
+                if (InRect(TimeQuickVolRect(), fx, fy) && m_onTimeQuickAction) {
+                    const int step = delta > 0 ? 1 : -1;
+                    m_onTimeQuickAction(TimeQuickAction::StepVolume, step, {});
+                    RefreshTabData(kTabTimeQuick);
+                    m_wheelAccum = 0;
+                    return true;
+                }
+                if (InRect(TimeQuickBrightRect(), fx, fy) && m_onTimeQuickAction) {
+                    const int step = delta > 0 ? 5 : -5;
+                    m_onTimeQuickAction(TimeQuickAction::StepBrightness, step, {});
+                    if (m_tqSnap.brightnessPct >= 0) {
+                        m_tqSnap.brightnessPct = std::clamp(m_tqSnap.brightnessPct + step, 0, 100);
+                    }
+                    m_wheelAccum = 0;
+                    return true;
+                }
+                if (m_tqSnap.notifApps.size() > 5 &&
+                    InRect(TimeQuickHeroRect(), fx, fy)) {
+                    const int maxOff = std::max(0, (int)m_tqSnap.notifApps.size() - 5);
+                    const int dirN = delta < 0 ? 1 : -1;
+                    m_tqNotifScroll = std::clamp(m_tqNotifScroll + dirN, 0, maxOff);
+                    m_wheelAccum = 0;
+                    return true;
+                }
+                if (TimeQuickMaxScrollX() > 1.0f &&
+                    fy >= TimeQuickDockRect().top - std::round(3.0f * m_scale)) {
+                    const float stepPx = (TimeQuickDockIconW() + TimeQuickDockGap()) * 2.2f;
+                    const float maxX = TimeQuickMaxScrollX();
+                    const float nextX = std::clamp(
+                        m_tqScrollTargetX + (delta < 0 ? stepPx : -stepPx), 0.0f, maxX);
+                    if (std::fabs(nextX - m_tqScrollTargetX) > 0.25f) {
+                        m_tqScrollTargetX = nextX;
+                        StartIslandAnimation();
+                    }
+                    m_wheelAccum = 0;
+                    return true;
+                }
             }
         }
         if (now - m_wheelLastAt > 0.25 ||
@@ -82292,6 +83644,7 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
             case kTabClipboard:  DrawClipboardTab(target, brush, now); break;
             case kTabBluetooth:  DrawBluetoothTab(target, brush); break;
             case kTabQuickStrip: DrawQuickStripTab(target, brush, now); break;
+            case kTabTimeQuick:  DrawTimeQuickTab(target, brush, now); break;
             default:             DrawMediaTab(target, brush, now); break;
         }
     }
@@ -83709,7 +85062,855 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
                     return;
                 }
             }
+        } else if (m_activeTab == kTabTimeQuick) {
+            D2D1_RECT_F timeR{}, weatherR{}, battR{}, pwrR{}, setR{};
+            TimeQuickTopBarRects(&timeR, &weatherR, &battR, &pwrR, &setR);
+            if (timeR.right > timeR.left && InRect(timeR, x, y)) { *outHdr = 1; return; }
+            if (weatherR.right > weatherR.left && InRect(weatherR, x, y)) { *outHdr = 2; return; }
+            if (battR.right > battR.left && InRect(battR, x, y)) { *outHdr = 3; return; }
+            if (InRect(pwrR, x, y)) { *outHdr = 4; return; }
+            if (InRect(setR, x, y)) { *outHdr = 5; return; }
+
+            const D2D1_RECT_F heroR = TimeQuickHeroRect();
+            if (InRect(heroR, x, y)) {
+                if (m_tqSnap.notifApps.empty()) {
+                    *outHdr = 1;
+                    return;
+                }
+                const D2D1_RECT_F clearR = TimeQuickNotifClearRect();
+                if (InRect(clearR, x, y)) { *outHdr = 7; return; }
+                for (int i = 0; i < 5; ++i) {
+                    if (m_tqNotifScroll + i >= (int)m_tqSnap.notifApps.size()) break;
+                    if (InRect(TimeQuickNotifAppSlotRect(i), x, y)) {
+                        *outHdr = 20 + i;
+                        return;
+                    }
+                }
+                *outHdr = 6;
+                return;
+            }
+
+            D2D1_RECT_F netR{}, btR{}, volR{}, brtR{};
+            TimeQuickGridRects(&netR, &btR, &volR, &brtR);
+            if (InRect(netR, x, y)) { *outHdr = 8; return; }
+            if (InRect(btR, x, y)) { *outHdr = 9; return; }
+            if (InRect(volR, x, y)) { *outHdr = 10; return; }
+            if (InRect(brtR, x, y)) { *outHdr = 12; return; }
+
+            const D2D1_RECT_F dockClip = TimeQuickDockClipRect();
+            if (InRect(dockClip, x, y)) {
+                std::vector<std::pair<int, D2D1_RECT_F>> tiles;
+                ComputeTimeQuickLayout(&tiles, nullptr, nullptr);
+                for (const auto& [idx, r] : tiles) {
+                    if (r.right < dockClip.left) continue;
+                    if (r.left > dockClip.right) break;
+                    if (InRect(r, x, y)) {
+                        *outRow = idx;
+                        return;
+                    }
+                }
+            }
         }
+    }
+
+    // ── TAB 7: TIME & QUICK PANEL (Airy, seamless borderless layout:
+    //    Header strip | Adaptive Clock / App-Icon Red-Dot Notifs | 2x2 Compact
+    //    Conn + Vol% + Bright% grid | Horizontal Hairline | Seamless Bottom Tray
+    //    & Extend Island strip with TrayListPanel opening beneath) ──────────────
+    void TimeQuickTopBarRects(D2D1_RECT_F* outTime,
+                              D2D1_RECT_F* outWeather,
+                              D2D1_RECT_F* outBatt,
+                              D2D1_RECT_F* outPower,
+                              D2D1_RECT_F* outSettings) const {
+        const float s = m_scale;
+        const float top = std::round(9.0f * s);
+        const float h = std::round(20.0f * s);
+        const float gap = std::round(3.0f * s);
+        const float btnW = std::round(21.0f * s);
+        float rx = HeaderRightEdge();
+
+        const D2D1_RECT_F setR{rx - btnW, top, rx, top + h};
+        rx = setR.left - gap;
+        const D2D1_RECT_F pwrR{rx - btnW, top, rx, top + h};
+        rx = pwrR.left - gap;
+
+        D2D1_RECT_F battR{};
+        if (m_tqSnap.batteryPct >= 0) {
+            const float bw = std::round(48.0f * s);
+            battR = {rx - bw, top, rx, top + h};
+            rx = battR.left - std::round(4.0f * s);
+        }
+
+        float lx = ContentLeftEdge();
+        D2D1_RECT_F timeR{};
+        if (!m_tqSnap.notifApps.empty() && !m_tqSnap.clockTime.empty()) {
+            const float tw = std::clamp(
+                std::round(((float)m_tqSnap.clockTime.size() * 6.8f + 12.0f) * s),
+                std::round(42.0f * s), std::round(70.0f * s));
+            if (lx + tw < rx - std::round(36.0f * s)) {
+                timeR = {lx, top, lx + tw, top + h};
+                lx = timeR.right + std::round(4.0f * s);
+            }
+        }
+        D2D1_RECT_F weatherR{};
+        if (rx - lx >= std::round(34.0f * s)) {
+            weatherR = {lx, top, rx, top + h};
+        }
+        if (outTime) *outTime = timeR;
+        if (outWeather) *outWeather = weatherR;
+        if (outBatt) *outBatt = battR;
+        if (outPower) *outPower = pwrR;
+        if (outSettings) *outSettings = setR;
+    }
+
+    D2D1_RECT_F TimeQuickHeroRect() const {
+        const float s = m_scale;
+        const float padL = ContentLeftEdge();
+        const float totalW = ContentRightEdge() - padL;
+        const float heroW = std::round(totalW * 0.555f);
+        return {padL, std::round(34.0f * s), padL + heroW, std::round(125.0f * s)};
+    }
+
+    D2D1_RECT_F TimeQuickHeroFooterRect() const {
+        const float s = m_scale;
+        const D2D1_RECT_F h = TimeQuickHeroRect();
+        return {h.left, h.bottom - std::round(21.0f * s),
+                h.right - std::round(4.0f * s), h.bottom - std::round(2.0f * s)};
+    }
+
+    D2D1_RECT_F TimeQuickNotifClearRect() const {
+        const float s = m_scale;
+        const D2D1_RECT_F h = TimeQuickHeroRect();
+        return {h.right - std::round(38.0f * s), h.top + std::round(2.0f * s),
+                h.right - std::round(2.0f * s), h.top + std::round(18.0f * s)};
+    }
+
+    D2D1_RECT_F TimeQuickNotifAppSlotRect(int slotIdx) const {
+        const float s = m_scale;
+        const D2D1_RECT_F h = TimeQuickHeroRect();
+        const float padX = std::round(2.0f * s);
+        const float gap = std::round(4.0f * s);
+        const float availW = std::max(1.0f, (h.right - h.left) - padX * 2.0f);
+        const float slotW = std::floor((availW - gap * 4.0f) / 5.0f);
+        const float slotH = std::round(38.0f * s);
+        const float top = h.top + std::round(24.0f * s);
+        const float x = h.left + padX + (float)slotIdx * (slotW + gap);
+        return {x, top, x + slotW, top + slotH};
+    }
+
+    void TimeQuickGridRects(D2D1_RECT_F* outNet,
+                            D2D1_RECT_F* outBt,
+                            D2D1_RECT_F* outVol,
+                            D2D1_RECT_F* outBright) const {
+        const float s = m_scale;
+        const D2D1_RECT_F hero = TimeQuickHeroRect();
+        const float x0 = hero.right + std::round(14.0f * s);
+        const float x1 = ContentRightEdge();
+        const float colGap = std::round(6.0f * s);
+        const float rowGap = std::round(6.0f * s);
+        const float cellW = std::floor((x1 - x0 - colGap) * 0.5f);
+        const float top0 = hero.top + std::round(4.0f * s);
+        const float cellH = std::round(39.0f * s);
+        if (outNet) *outNet = {x0, top0, x0 + cellW, top0 + cellH};
+        if (outBt) *outBt = {x0 + cellW + colGap, top0, x1, top0 + cellH};
+        const float top1 = top0 + cellH + rowGap;
+        if (outVol) *outVol = {x0, top1, x0 + cellW, top1 + cellH};
+        if (outBright) *outBright = {x0 + cellW + colGap, top1, x1, top1 + cellH};
+    }
+
+    D2D1_RECT_F TimeQuickVolRect() const {
+        D2D1_RECT_F volR{};
+        TimeQuickGridRects(nullptr, nullptr, &volR, nullptr);
+        return volR;
+    }
+
+    D2D1_RECT_F TimeQuickBrightRect() const {
+        D2D1_RECT_F brtR{};
+        TimeQuickGridRects(nullptr, nullptr, nullptr, &brtR);
+        return brtR;
+    }
+
+    D2D1_RECT_F TimeQuickDockRect() const {
+        const float s = m_scale;
+        return {ContentLeftEdge(), std::round(134.0f * s),
+                ContentRightEdge(), std::round(164.0f * s)};
+    }
+
+    D2D1_RECT_F TimeQuickDockClipRect() const {
+        return TimeQuickDockRect();
+    }
+
+    float TimeQuickDockIconW() const { return std::round(26.0f * m_scale); }
+    float TimeQuickDockGap() const { return std::round(4.0f * m_scale); }
+
+    bool IsTimeQuickItemVisible(const TimeQuickItem& it) const {
+        return !(it.isTray && !it.trayPinned);
+    }
+
+    float TimeQuickDockTileWidth(const TimeQuickItem& it) const {
+        const float s = m_scale;
+        if (it.isTrayToggle) {
+            return !it.badge.empty() ? std::round(38.0f * s) : std::round(26.0f * s);
+        }
+        if (it.desktopsCount > 0) {
+            return it.desktopsCount > 9
+                       ? std::round(34.0f * s)
+                       : std::round((float)(it.desktopsCount * 6 + 10) * s);
+        }
+        if (!it.topLine.empty() || !it.botLine.empty()) {
+            const size_t chars = std::max(it.topLine.size(), it.botLine.size());
+            return std::clamp(std::round(((float)chars * 5.6f + 12.0f) * s),
+                              std::round(36.0f * s), std::round(64.0f * s));
+        }
+        if (it.textOnly && !it.badge.empty()) {
+            return std::clamp(std::round(((float)it.badge.size() * 6.5f + 12.0f) * s),
+                              std::round(28.0f * s), std::round(56.0f * s));
+        }
+        if (!it.isTray && !it.badge.empty()) {
+            return std::clamp(std::round((22.0f + (float)it.badge.size() * 5.6f) * s),
+                              std::round(38.0f * s), std::round(74.0f * s));
+        }
+        return TimeQuickDockIconW();
+    }
+
+    void ComputeTimeQuickLayout(
+        std::vector<std::pair<int, D2D1_RECT_F>>* outTiles,
+        std::vector<float>* outDividers,
+        float* outTotalW) const {
+        const float s = m_scale;
+        const D2D1_RECT_F clip = TimeQuickDockClipRect();
+        const float left0 = clip.left;
+        const float tileTop = clip.top + std::round(2.0f * s);
+        const float tileBot = clip.bottom - std::round(2.0f * s);
+        const float gap = TimeQuickDockGap();
+        const float divGap = std::round(11.0f * s);
+        const int n = (int)m_tqSnap.items.size();
+
+        static constexpr TimeQuickGroup kDockGroups[2] = {
+            TimeQuickGroup::Tray, TimeQuickGroup::Utilities};
+        float curX = 0.0f;
+        bool hadGroup = false;
+        for (TimeQuickGroup grp : kDockGroups) {
+            int count = 0;
+            for (int i = 0; i < n; ++i) {
+                if (m_tqSnap.items[i].group == grp &&
+                    IsTimeQuickItemVisible(m_tqSnap.items[i])) {
+                    ++count;
+                }
+            }
+            if (count == 0) continue;
+            if (hadGroup) {
+                if (outDividers) {
+                    outDividers->push_back(left0 + curX + divGap * 0.5f - m_tqScrollX);
+                }
+                curX += divGap;
+            }
+            bool firstInGrp = true;
+            for (int i = 0; i < n; ++i) {
+                const auto& it = m_tqSnap.items[i];
+                if (it.group != grp || !IsTimeQuickItemVisible(it)) continue;
+                if (!firstInGrp) curX += gap;
+                firstInGrp = false;
+                const float tw = TimeQuickDockTileWidth(it);
+                if (outTiles) {
+                    const float x = left0 + curX - m_tqScrollX;
+                    outTiles->push_back({i, {x, tileTop, x + tw, tileBot}});
+                }
+                curX += tw;
+            }
+            hadGroup = true;
+        }
+        if (outTotalW) *outTotalW = curX;
+    }
+
+    float TimeQuickMaxScrollX() const {
+        float totalW = 0.0f;
+        ComputeTimeQuickLayout(nullptr, nullptr, &totalW);
+        const D2D1_RECT_F clip = TimeQuickDockClipRect();
+        const float viewW = std::max(1.0f, clip.right - clip.left);
+        return std::max(0.0f, totalW - viewW);
+    }
+
+    void TimeQuickScrollBarGeometry(D2D1_RECT_F* outTrack,
+                                    D2D1_RECT_F* outHit,
+                                    float* outThumbLeft,
+                                    float* outThumbW) const {
+        const float s = m_scale;
+        const float maxX = TimeQuickMaxScrollX();
+        const D2D1_RECT_F dock = TimeQuickDockRect();
+        const float left = dock.left;
+        const float right = dock.right;
+        const float trackW = std::max(1.0f, right - left);
+        const float top = dock.bottom + std::round(3.0f * s);
+        const float barH = std::max(2.5f, std::round(2.5f * s));
+        const D2D1_RECT_F track{left, top, right, top + barH};
+        const D2D1_RECT_F hit{left, top - std::round(4.0f * s),
+                              right, top + barH + std::round(5.0f * s)};
+        if (outTrack) *outTrack = track;
+        if (outHit) *outHit = hit;
+        if (maxX <= 1.0f) {
+            if (outThumbLeft) *outThumbLeft = left;
+            if (outThumbW) *outThumbW = trackW;
+            return;
+        }
+        const float totalW = trackW + maxX;
+        const float thumbW = std::clamp(trackW * (trackW / totalW),
+                                        std::round(28.0f * s), trackW);
+        const float travel = std::max(1.0f, trackW - thumbW);
+        const float frac = std::clamp(m_tqScrollX / maxX, 0.0f, 1.0f);
+        if (outThumbLeft) *outThumbLeft = left + travel * frac;
+        if (outThumbW) *outThumbW = thumbW;
+    }
+
+    void UpdateTimeQuickScrollFromX(float x) {
+        const float maxX = TimeQuickMaxScrollX();
+        if (maxX <= 1.0f) return;
+        D2D1_RECT_F track{};
+        float thumbW = 0.0f;
+        TimeQuickScrollBarGeometry(&track, nullptr, nullptr, &thumbW);
+        const float travel = std::max(1.0f, (track.right - track.left) - thumbW);
+        const float frac = std::clamp((x - m_tqBarGrabOffset - track.left) / travel, 0.0f, 1.0f);
+        m_tqScrollX = frac * maxX;
+        m_tqScrollTargetX = m_tqScrollX;
+    }
+
+    void DrawTimeQuickTab(ID2D1RenderTarget* target,
+                          ID2D1SolidColorBrush* brush,
+                          double now) {
+        const float s = m_scale;
+        const D2D1_DRAW_TEXT_OPTIONS txtOpt = TabTextOpts();
+        const bool isAct = (m_activeTab == kTabTimeQuick);
+        const int hovId = isAct ? m_hoverHdrBtn : 0;
+
+        auto drawHoverPill = [&](const D2D1_RECT_F& r, float rad, bool hov, bool lit) {
+            if (!hov && !lit) return;
+            brush->SetColor(lit ? Accent(hov ? 0.22f : 0.14f) : Fg(0.08f));
+            target->FillRoundedRectangle({r, rad, rad}, brush);
+        };
+
+        // ── 1. CLEAN BORDERLESS HEADER ROW ──
+        D2D1_RECT_F timeR{}, weatherR{}, battR{}, pwrR{}, setR{};
+        TimeQuickTopBarRects(&timeR, &weatherR, &battR, &pwrR, &setR);
+        const float hdrRad = std::round(6.0f * s);
+
+        if (timeR.right > timeR.left && m_headerFmt) {
+            drawHoverPill(timeR, hdrRad, hovId == 1, false);
+            brush->SetColor(hovId == 1 ? Accent(0.95f) : Fg(0.96f));
+            target->DrawText(m_tqSnap.clockTime.c_str(), (UINT32)m_tqSnap.clockTime.size(),
+                             m_headerFmt.get(),
+                             {timeR.left + std::round(2.0f * s), timeR.top, timeR.right, timeR.bottom},
+                             brush, txtOpt);
+        }
+
+        if (weatherR.right > weatherR.left) {
+            drawHoverPill(weatherR, hdrRad, hovId == 2, m_tqSnap.weatherOpen);
+            const D2D1_RECT_F icoR{weatherR.left + std::round(2.0f * s), weatherR.top,
+                                   weatherR.left + std::round(18.0f * s), weatherR.bottom};
+            if (m_smallIconFmt) {
+                brush->SetColor(m_tqSnap.weatherValid ? Fg(0.92f) : Fg(0.58f));
+                DrawGlyph(target, &m_tqSnap.weatherGlyph, 1, m_smallIconFmt.get(), icoR, brush);
+            }
+            std::wstring wTxt;
+            if (m_tqSnap.weatherValid) {
+                wTxt = m_tqSnap.weatherTemp;
+                const float availW = weatherR.right - icoR.right - std::round(4.0f * s);
+                if (!m_tqSnap.weatherCity.empty() && availW > std::round(64.0f * s)) {
+                    wTxt += L" \u00B7 " + m_tqSnap.weatherCity;
+                }
+            } else {
+                wTxt = Tr(L"Weather", L"Clima");
+            }
+            if (m_smallFmt) {
+                brush->SetColor(hovId == 2 ? Fg(0.96f)
+                                           : (m_tqSnap.weatherValid ? Fg(0.76f) : Fg(0.55f)));
+                target->DrawText(wTxt.c_str(), (UINT32)wTxt.size(), m_smallFmt.get(),
+                                 {icoR.right + std::round(3.0f * s), weatherR.top,
+                                  weatherR.right - std::round(2.0f * s), weatherR.bottom},
+                                 brush, txtOpt);
+            }
+        }
+
+        if (battR.right > battR.left) {
+            drawHoverPill(battR, hdrRad, hovId == 3, m_tqSnap.batteryOpen);
+            const D2D1_COLOR_F green{0.19f, 0.82f, 0.35f, 1.0f};
+            const D2D1_COLOR_F red{1.0f, 0.27f, 0.23f, 1.0f};
+            const D2D1_COLOR_F icoCol = m_tqSnap.batteryLow ? red
+                                      : m_tqSnap.batteryCharging ? green
+                                      : Fg(hovId == 3 ? 0.96f : 0.78f);
+            const D2D1_RECT_F bIco{battR.left + std::round(2.0f * s), battR.top,
+                                   battR.left + std::round(18.0f * s), battR.bottom};
+            if (m_smallIconFmt && !m_tqSnap.batteryGlyph.empty()) {
+                brush->SetColor(icoCol);
+                DrawGlyph(target, m_tqSnap.batteryGlyph.c_str(),
+                          (UINT32)m_tqSnap.batteryGlyph.size(),
+                          m_smallIconFmt.get(), bIco, brush);
+            }
+            if (m_smallFmt) {
+                const std::wstring pct = std::to_wstring(m_tqSnap.batteryPct) + L"%";
+                brush->SetColor(m_tqSnap.batteryLow ? red : Fg(hovId == 3 ? 0.96f : 0.78f));
+                target->DrawText(pct.c_str(), (UINT32)pct.size(), m_smallFmt.get(),
+                                 {bIco.right + std::round(2.0f * s), battR.top,
+                                  battR.right - std::round(2.0f * s), battR.bottom},
+                                 brush, txtOpt);
+            }
+        }
+
+        drawHoverPill(pwrR, hdrRad, hovId == 4, m_tqSnap.powerOpen);
+        if (m_smallIconFmt) {
+            const WCHAR pGlyph = 0xE7E8;
+            brush->SetColor(m_tqSnap.powerOpen ? Accent(0.96f) : Fg(hovId == 4 ? 0.96f : 0.68f));
+            DrawGlyph(target, &pGlyph, 1, m_smallIconFmt.get(), pwrR, brush);
+        }
+        drawHoverPill(setR, hdrRad, hovId == 5, false);
+        if (m_smallIconFmt) {
+            const WCHAR sGlyph = kGlyphSettings;
+            brush->SetColor(Fg(hovId == 5 ? 0.96f : 0.68f));
+            DrawGlyph(target, &sGlyph, 1, m_smallIconFmt.get(), setR, brush);
+        }
+
+        // Hovered bottom-dock label (shown cleanly in hero footer)
+        std::wstring dockHoverHint;
+        if (isAct && m_hoverRow >= 0 && m_hoverRow < (int)m_tqSnap.items.size()) {
+            const auto& it = m_tqSnap.items[m_hoverRow];
+            if (it.isTrayToggle) {
+                dockHoverHint = Tr(L"More tray icons", L"Mais \u00EDcones da bandeja");
+                if (!it.badge.empty()) dockHoverHint += L" (" + it.badge + L")";
+            } else {
+                dockHoverHint = it.label;
+                if (!it.badge.empty() && dockHoverHint.find(it.badge) == std::wstring::npos) {
+                    dockHoverHint += L" \u00B7 " + it.badge;
+                }
+            }
+        }
+
+        // ── 2. SEAMLESS LEFT HERO ZONE (No enclosing box!) ──
+        const D2D1_RECT_F heroR = TimeQuickHeroRect();
+        if (m_tqSnap.notifApps.empty()) {
+            const bool hasFooter = !dockHoverHint.empty() ||
+                                   m_tqSnap.privacyCam || m_tqSnap.privacyMic;
+            const bool timeHov = (hovId == 1);
+            if (timeHov) {
+                const D2D1_RECT_F hlR{heroR.left - std::round(4.0f * s), heroR.top,
+                                      heroR.right, heroR.bottom - std::round(4.0f * s)};
+                brush->SetColor(Fg(0.055f));
+                target->FillRoundedRectangle({hlR, std::round(8.0f * s), std::round(8.0f * s)}, brush);
+            }
+            const bool hasTime = !m_tqSnap.clockTime.empty();
+            const bool hasDate = !m_tqSnap.clockDate.empty();
+            const float vShift = hasFooter ? 0.0f : std::round(8.0f * s);
+            if (hasTime && m_clockHeroFmt) {
+                const D2D1_RECT_F tR{heroR.left + std::round(2.0f * s),
+                                     heroR.top + std::round(8.0f * s) + vShift,
+                                     heroR.right - std::round(4.0f * s),
+                                     heroR.top + std::round(44.0f * s) + vShift};
+                brush->SetColor(Fg(0.97f));
+                target->DrawText(m_tqSnap.clockTime.c_str(), (UINT32)m_tqSnap.clockTime.size(),
+                                 m_clockHeroFmt.get(), tR, brush, txtOpt);
+            }
+            if (hasDate && (hasTime ? m_artistFmt : m_clockHeroFmt)) {
+                IDWriteTextFormat* dfmt = hasTime ? m_artistFmt.get() : m_clockHeroFmt.get();
+                const D2D1_RECT_F dR{heroR.left + std::round(2.0f * s),
+                                     (hasTime ? (heroR.top + std::round(44.0f * s))
+                                              : (heroR.top + std::round(12.0f * s))) + vShift,
+                                     heroR.right - std::round(4.0f * s),
+                                     heroR.top + std::round(64.0f * s) + vShift};
+                brush->SetColor(Fg(hasTime ? 0.60f : 0.94f));
+                target->DrawText(m_tqSnap.clockDate.c_str(), (UINT32)m_tqSnap.clockDate.size(),
+                                 dfmt, dR, brush, txtOpt);
+            }
+            if (hasFooter) {
+                const D2D1_RECT_F ftR = TimeQuickHeroFooterRect();
+                std::wstring ftText;
+                D2D1_COLOR_F ftCol = Fg(0.45f);
+                WCHAR ftGlyph = 0;
+                if (!dockHoverHint.empty()) {
+                    ftText = dockHoverHint;
+                    ftCol = Accent(0.94f);
+                } else {
+                    ftText = m_tqSnap.privacyCam ? Tr(L"Camera active", L"C\u00E2mera ativa")
+                                                 : Tr(L"Mic active", L"Mic ativo");
+                    ftCol = m_tqSnap.privacyCam ? D2D1::ColorF(0.19f, 0.82f, 0.35f, 0.96f)
+                                                : D2D1::ColorF(1.0f, 0.62f, 0.04f, 0.96f);
+                    ftGlyph = m_tqSnap.privacyCam ? 0xE714 : 0xE720;
+                }
+                float txL = ftR.left + std::round(2.0f * s);
+                if (ftGlyph && m_smallIconFmt) {
+                    const D2D1_RECT_F gR{txL, ftR.top, txL + std::round(14.0f * s), ftR.bottom};
+                    brush->SetColor(ftCol);
+                    DrawGlyph(target, &ftGlyph, 1, m_smallIconFmt.get(), gR, brush);
+                    txL = gR.right + std::round(3.0f * s);
+                }
+                if (m_smallFmt && !ftText.empty()) {
+                    brush->SetColor(ftCol);
+                    target->DrawText(ftText.c_str(), (UINT32)ftText.size(), m_smallFmt.get(),
+                                     {txL, ftR.top, ftR.right - std::round(2.0f * s), ftR.bottom},
+                                     brush, txtOpt);
+                }
+            }
+        } else {
+            // Mode B: Seamless App Icons + Signature Red Dot / Count Badge
+            const D2D1_RECT_F clR = TimeQuickNotifClearRect();
+            const int totalApps = (int)m_tqSnap.notifApps.size();
+            const int totalCnt = std::max(totalApps, m_tqSnap.totalNotifCount);
+
+            if (m_tqBoldSmallFmt) {
+                std::wstring hdrTxt = Tr(L"Notifications", L"Notifica\u00E7\u00F5es");
+                hdrTxt += L" \u00B7 " + std::to_wstring(totalCnt);
+                brush->SetColor(hovId == 6 ? Accent(0.95f) : Fg(0.84f));
+                target->DrawText(hdrTxt.c_str(), (UINT32)hdrTxt.size(), m_tqBoldSmallFmt.get(),
+                                 {heroR.left + std::round(2.0f * s), heroR.top + std::round(2.0f * s),
+                                  clR.left - std::round(4.0f * s), heroR.top + std::round(18.0f * s)},
+                                 brush, txtOpt);
+            }
+            drawHoverPill(clR, std::round(5.0f * s), hovId == 7, false);
+            if (m_smallCenterFmt) {
+                const PCWSTR clLbl = Tr(L"Clear", L"Limpar");
+                brush->SetColor(hovId == 7 ? Fg(0.95f) : Fg(0.50f));
+                target->DrawText(clLbl, (UINT32)wcslen(clLbl), m_smallCenterFmt.get(),
+                                 clR, brush, txtOpt);
+            }
+
+            const int iconPx = std::max(16, (int)std::round(24.0f * s));
+            const float icoSz = std::round(22.0f * s);
+            const D2D1_COLOR_F redBadge{1.0f, 0.27f, 0.23f, 1.0f};
+            for (int i = 0; i < 5; ++i) {
+                const int idx = m_tqNotifScroll + i;
+                if (idx >= totalApps) break;
+                const auto& app = m_tqSnap.notifApps[idx];
+                const D2D1_RECT_F slotR = TimeQuickNotifAppSlotRect(i);
+                const bool slotHov = (hovId == 20 + i);
+                drawHoverPill(slotR, std::round(8.0f * s), slotHov, false);
+                const float cx = (slotR.left + slotR.right) * 0.5f;
+                const float cy = (slotR.top + slotR.bottom) * 0.5f + std::round(1.0f * s);
+                const D2D1_RECT_F icoR{std::round(cx - icoSz * 0.5f), std::round(cy - icoSz * 0.5f),
+                                       std::round(cx + icoSz * 0.5f), std::round(cy + icoSz * 0.5f)};
+                ID2D1Bitmap* bmp = KeptAppIconFor(m_tqAppIcons, target, Wic(), m_hwnd,
+                                                  app.appId, iconPx, now);
+                if (bmp) {
+                    target->DrawBitmap(bmp, icoR, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                } else if (m_iconFmt) {
+                    const WCHAR fb = 0xE737;
+                    brush->SetColor(Fg(0.86f));
+                    DrawGlyph(target, &fb, 1, m_iconFmt.get(), icoR, brush);
+                }
+                if (app.count > 1 && m_tqBadgeFmt) {
+                    const std::wstring num = app.count > 99 ? L"99+" : std::to_wstring(app.count);
+                    const float bh = std::round(12.0f * s);
+                    const float bw = std::max(bh, std::round(((float)num.size() * 5.2f + 5.0f) * s));
+                    const D2D1_RECT_F bub{
+                        icoR.right - bw * 0.55f,
+                        icoR.top - bh * 0.35f,
+                        icoR.right + bw * 0.45f,
+                        icoR.top + bh * 0.65f};
+                    brush->SetColor(redBadge);
+                    target->FillRoundedRectangle({bub, bh * 0.5f, bh * 0.5f}, brush);
+                    const float ink = g_theme.light > 0.5f ? 0.0f : 1.0f;
+                    brush->SetColor(D2D1::ColorF(ink, ink, ink, 1.0f));
+                    target->DrawText(num.c_str(), (UINT32)num.size(), m_tqBadgeFmt.get(),
+                                     bub, brush, txtOpt);
+                } else {
+                    const float dot = 3.5f * s;
+                    brush->SetColor(redBadge);
+                    target->FillEllipse({{icoR.right - dot * 0.45f, icoR.top + dot * 0.45f}, dot, dot}, brush);
+                }
+            }
+
+            std::wstring prevLine;
+            D2D1_COLOR_F prevCol = Fg(0.56f);
+            if (!dockHoverHint.empty()) {
+                prevLine = dockHoverHint;
+                prevCol = Accent(0.94f);
+            } else {
+                int focusIdx = 0;
+                if (hovId >= 20 && hovId < 25) {
+                    const int cand = m_tqNotifScroll + (hovId - 20);
+                    if (cand >= 0 && cand < totalApps) {
+                        focusIdx = cand;
+                        prevCol = Fg(0.88f);
+                    }
+                }
+                const auto& fa = m_tqSnap.notifApps[focusIdx];
+                prevLine = fa.appName;
+                const std::wstring& body = !fa.latestTitle.empty() ? fa.latestTitle : fa.latestText;
+                if (!body.empty()) {
+                    if (!prevLine.empty()) prevLine += L" \u00B7 ";
+                    prevLine += body;
+                }
+                for (auto& ch : prevLine) {
+                    if (ch == L'\r' || ch == L'\n' || ch == L'\t') ch = L' ';
+                }
+            }
+            if (m_smallFmt && !prevLine.empty()) {
+                const D2D1_RECT_F pvR{heroR.left + std::round(2.0f * s),
+                                      heroR.bottom - std::round(21.0f * s),
+                                      heroR.right - std::round(4.0f * s),
+                                      heroR.bottom - std::round(2.0f * s)};
+                brush->SetColor(prevCol);
+                target->DrawText(prevLine.c_str(), (UINT32)prevLine.size(), m_smallFmt.get(),
+                                 pvR, brush, txtOpt);
+            }
+        }
+
+        // Subtle vertical hairline separating Hero & compact 2x2 Quick Controls
+        {
+            const float vx = std::round(heroR.right + 7.0f * s) + 0.5f;
+            brush->SetColor(Fg(0.08f));
+            target->DrawLine({vx, heroR.top + std::round(4.0f * s)},
+                             {vx, heroR.bottom - std::round(4.0f * s)}, brush, 1.0f);
+        }
+
+        // ── 3. AIRY BORDERLESS 2x2 QUICK GRID (Wi-Fi/LAN, Bluetooth, Volume %, Brightness %) ──
+        D2D1_RECT_F netR{}, btR{}, volR{}, brtR{};
+        TimeQuickGridRects(&netR, &btR, &volR, &brtR);
+        const float cellRad = std::round(8.0f * s);
+
+        auto drawCompactTile = [&](const D2D1_RECT_F& r, bool hov, bool lit,
+                                   WCHAR glyph, D2D1_COLOR_F icoCol,
+                                   const std::wstring& label, D2D1_COLOR_F lblCol) {
+            drawHoverPill(r, cellRad, hov, lit);
+            const D2D1_RECT_F icoR{r.left, r.top + std::round(3.0f * s),
+                                   r.right, r.top + std::round(21.0f * s)};
+            if (m_iconFmt) {
+                brush->SetColor(icoCol);
+                DrawGlyph(target, &glyph, 1, m_iconFmt.get(), icoR, brush);
+            }
+            if (m_smallCenterFmt && !label.empty()) {
+                const D2D1_RECT_F txtR{r.left + std::round(2.0f * s), r.top + std::round(21.0f * s),
+                                       r.right - std::round(2.0f * s), r.bottom - std::round(2.0f * s)};
+                brush->SetColor(lblCol);
+                target->DrawText(label.c_str(), (UINT32)label.size(), m_smallCenterFmt.get(),
+                                 txtR, brush, txtOpt);
+            }
+        };
+
+        // Network (Wi-Fi / LAN)
+        {
+            const WCHAR nGlyph = !m_tqSnap.netGlyph.empty() ? m_tqSnap.netGlyph[0] : (WCHAR)0xE701;
+            drawCompactTile(netR, hovId == 8, m_tqSnap.netOpen, nGlyph,
+                            m_tqSnap.netOnline ? Accent(0.95f) : Fg(0.54f),
+                            m_tqSnap.netLabel, Fg(m_tqSnap.netOnline ? 0.90f : 0.54f));
+        }
+
+        // Bluetooth
+        {
+            const bool btLit = m_tqSnap.btConnected || m_tqSnap.btOn;
+            drawCompactTile(btR, hovId == 9, m_tqSnap.btOpen, kGlyphBluetooth,
+                            btLit ? Accent(0.95f) : Fg(0.54f),
+                            m_tqSnap.btLabel, Fg(btLit ? 0.90f : 0.54f));
+        }
+
+        // Volume % (click opens Sound, right/middle-click mutes, wheel steps %)
+        {
+            const bool vValid = (m_tqSnap.volumePct >= 0);
+            const WCHAR vGlyph = (m_tqSnap.volumeMuted || m_tqSnap.volumePct == 0)
+                                     ? kGlyphMute
+                                 : (m_tqSnap.volumePct < 34) ? kGlyphVolume[1]
+                                 : (m_tqSnap.volumePct < 67) ? kGlyphVolume[2]
+                                                             : kGlyphVolume[3];
+            const std::wstring vTxt = !vValid ? L"--"
+                                    : m_tqSnap.volumeMuted
+                                          ? std::wstring(Tr(L"Mute", L"Mudo"))
+                                          : (std::to_wstring(m_tqSnap.volumePct) + L"%");
+            drawCompactTile(volR, hovId == 10, false, vGlyph,
+                            m_tqSnap.volumeMuted ? Fg(0.46f) : Fg(hovId == 10 ? 0.98f : 0.88f),
+                            vTxt, m_tqSnap.volumeMuted ? Fg(0.46f) : Fg(0.84f));
+        }
+
+        // Brightness % (click opens Display, wheel steps %)
+        {
+            const bool bValid = (m_tqSnap.brightnessPct >= 0);
+            const std::wstring bTxt = bValid ? (std::to_wstring(m_tqSnap.brightnessPct) + L"%") : L"--";
+            drawCompactTile(brtR, hovId == 12, false, 0xE706,
+                            Fg(hovId == 12 ? 0.98f : 0.88f),
+                            bTxt, Fg(0.84f));
+        }
+
+        // ── 4. SINGLE HORIZONTAL HAIRLINE + SEAMLESS BOTTOM TRAY / EXTEND STRIP (NO PILL WRAPPER) ──
+        {
+            const float hy = std::round(129.5f * s) + 0.5f;
+            brush->SetColor(Fg(0.08f));
+            target->DrawLine({ContentLeftEdge(), hy}, {ContentRightEdge(), hy}, brush, 1.0f);
+        }
+
+        std::vector<std::pair<int, D2D1_RECT_F>> tiles;
+        std::vector<float> dividers;
+        ComputeTimeQuickLayout(&tiles, &dividers, nullptr);
+
+        const D2D1_RECT_F clip = TimeQuickDockClipRect();
+        target->PushAxisAlignedClip(clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+        if (tiles.empty() && m_smallCenterFmt) {
+            const PCWSTR emptyLbl = Tr(L"System tray", L"Bandeja do sistema");
+            brush->SetColor(Fg(0.40f));
+            target->DrawText(emptyLbl, (UINT32)wcslen(emptyLbl), m_smallCenterFmt.get(),
+                             clip, brush, txtOpt);
+        }
+
+        brush->SetColor(Fg(0.10f));
+        for (float dx : dividers) {
+            if (dx >= clip.left && dx <= clip.right) {
+                const float xSnap = std::round(dx) + 0.5f;
+                target->DrawLine({xSnap, clip.top + std::round(6.0f * s)},
+                                 {xSnap, clip.bottom - std::round(6.0f * s)}, brush, 1.0f);
+            }
+        }
+
+        const float tileRad = std::round(6.0f * s);
+        for (const auto& [i, r] : tiles) {
+            if (r.right < clip.left - 2.0f) continue;
+            if (r.left > clip.right + 2.0f) break;
+            const auto& it = m_tqSnap.items[i];
+            const bool hov = (isAct && m_hoverRow == i);
+            const bool lit = it.active;
+
+            drawHoverPill(r, tileRad, hov, lit);
+
+            if (it.isTray) {
+                ID2D1Bitmap* bmp = TrayIconBitmap(m_tqTrayBitmaps, target, Wic(), it.trayIcon);
+                if (bmp) {
+                    const float sz = std::round(16.0f * s);
+                    const float cx = (r.left + r.right) * 0.5f;
+                    const float cy = (r.top + r.bottom) * 0.5f;
+                    const D2D1_RECT_F dst{std::round(cx - sz * 0.5f), std::round(cy - sz * 0.5f),
+                                          std::round(cx + sz * 0.5f), std::round(cy + sz * 0.5f)};
+                    target->DrawBitmap(bmp, dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                } else if (m_smallIconFmt) {
+                    const WCHAR fb = 0xE737;
+                    brush->SetColor(Fg(0.84f));
+                    DrawGlyph(target, &fb, 1, m_smallIconFmt.get(), r, brush);
+                }
+            } else if (it.isTrayToggle) {
+                // Opens built-in TrayListPanel beneath Dynamic Island (⌄ / ⌃)
+                const WCHAR chev = lit ? (WCHAR)0xE70E : (WCHAR)0xE70D;
+                const bool showCount = !it.badge.empty();
+                const D2D1_RECT_F icoR = showCount
+                                             ? D2D1_RECT_F{r.left + std::round(2.0f * s), r.top,
+                                                           r.left + std::round(17.0f * s), r.bottom}
+                                             : r;
+                if (m_smallIconFmt) {
+                    brush->SetColor(lit ? Accent(0.96f) : Fg(hov ? 0.96f : 0.76f));
+                    DrawGlyph(target, &chev, 1, m_smallIconFmt.get(), icoR, brush);
+                }
+                if (showCount && m_tqBadgeFmt) {
+                    const D2D1_RECT_F cntR{icoR.right - std::round(1.0f * s), r.top,
+                                           r.right - std::round(3.0f * s), r.bottom};
+                    brush->SetColor(lit ? Accent(0.95f) : Fg(0.68f));
+                    target->DrawText(it.badge.c_str(), (UINT32)it.badge.size(),
+                                     m_tqBadgeFmt.get(), cntR, brush, txtOpt);
+                }
+            } else if (it.desktopsCount > 0) {
+                // Exact Extend Island virtual desktop dots (or "2/12" when >9)
+                if (it.desktopsCount > 9 && m_tqBadgeFmt) {
+                    const std::wstring txt = std::to_wstring(it.desktopsCurrent + 1) +
+                                             L"/" + std::to_wstring(it.desktopsCount);
+                    brush->SetColor(Fg(hov ? 0.96f : 0.84f));
+                    target->DrawText(txt.c_str(), (UINT32)txt.size(), m_tqBadgeFmt.get(),
+                                     r, brush, txtOpt);
+                } else {
+                    const float midY = (r.top + r.bottom) * 0.5f;
+                    const float thick = std::max(3.0f, std::round(3.5f * s));
+                    const float gapD = std::round(3.0f * s);
+                    float totalW = 0.0f;
+                    for (int d = 0; d < it.desktopsCount; ++d) {
+                        totalW += (d == it.desktopsCurrent ? 8.5f : 3.5f) * s;
+                        if (d + 1 < it.desktopsCount) totalW += gapD;
+                    }
+                    float dx = (r.left + r.right - totalW) * 0.5f;
+                    for (int d = 0; d < it.desktopsCount; ++d) {
+                        const bool cur = (d == it.desktopsCurrent);
+                        const float len = (cur ? 8.5f : 3.5f) * s;
+                        brush->SetColor(cur ? Fg(0.95f) : Fg(0.36f));
+                        target->FillRoundedRectangle(
+                            {{dx, midY - thick * 0.5f, dx + len, midY + thick * 0.5f},
+                             thick * 0.5f, thick * 0.5f}, brush);
+                        dx += len + gapD;
+                    }
+                }
+            } else if (!it.topLine.empty() || !it.botLine.empty()) {
+                // Exact Extend Island 2-line stacked metric (CPU/RAM/GPU/NetSpeed/Timer/AI/WorldClock)
+                const float midY = (r.top + r.bottom) * 0.5f;
+                if (!it.topLine.empty() && m_tqMiniFmt) {
+                    const D2D1_RECT_F topR{r.left + std::round(2.0f * s), r.top + std::round(1.0f * s),
+                                           r.right - std::round(2.0f * s), midY + std::round(0.5f * s)};
+                    brush->SetColor(Fg(0.54f));
+                    target->DrawText(it.topLine.c_str(), (UINT32)it.topLine.size(),
+                                     m_tqMiniFmt.get(), topR, brush, txtOpt);
+                }
+                if (!it.botLine.empty() && m_tqBadgeFmt) {
+                    const D2D1_RECT_F botR{r.left + std::round(2.0f * s), midY - std::round(1.0f * s),
+                                           r.right - std::round(2.0f * s), r.bottom - std::round(1.0f * s)};
+                    brush->SetColor(it.colorRgb >= 0 ? RgbColor(it.colorRgb, 0.96f)
+                                                     : (lit ? Accent(0.96f) : Fg(0.94f)));
+                    target->DrawText(it.botLine.c_str(), (UINT32)it.botLine.size(),
+                                     m_tqBadgeFmt.get(), botR, brush, txtOpt);
+                }
+            } else if (it.textOnly && !it.badge.empty()) {
+                // Pure text slot (InputMethod "ENG"/"VIE", etc.)
+                if (m_tqBadgeFmt) {
+                    brush->SetColor(it.colorRgb >= 0 ? RgbColor(it.colorRgb, 0.96f)
+                                                     : (lit ? Accent(0.96f) : Fg(hov ? 0.98f : 0.90f)));
+                    target->DrawText(it.badge.c_str(), (UINT32)it.badge.size(),
+                                     m_tqBadgeFmt.get(), r, brush, txtOpt);
+                }
+            } else {
+                const bool hasBadge = !it.badge.empty();
+                const D2D1_RECT_F icoR = hasBadge
+                                             ? D2D1_RECT_F{r.left + std::round(3.0f * s), r.top,
+                                                           r.left + std::round(19.0f * s), r.bottom}
+                                             : r;
+                if (!it.appIconKey.empty()) {
+                    const int px = std::max(16, (int)std::round(18.0f * s));
+                    ID2D1Bitmap* bmp = KeptAppIconFor(m_tqAppIcons, target, Wic(), m_hwnd,
+                                                      it.appIconKey, px, now);
+                    if (bmp) {
+                        const float sz = std::round(15.0f * s);
+                        const float cx = (icoR.left + icoR.right) * 0.5f;
+                        const float cy = (icoR.top + icoR.bottom) * 0.5f;
+                        target->DrawBitmap(bmp, {std::round(cx - sz * 0.5f), std::round(cy - sz * 0.5f),
+                                                 std::round(cx + sz * 0.5f), std::round(cy + sz * 0.5f)},
+                                           1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                    } else if (!it.glyph.empty() && m_smallIconFmt) {
+                        brush->SetColor(lit ? Accent(0.96f) : Fg(hov ? 0.96f : 0.84f));
+                        DrawGlyph(target, it.glyph.c_str(), (UINT32)it.glyph.size(),
+                                  m_smallIconFmt.get(), icoR, brush);
+                    }
+                } else if (!it.glyph.empty() && m_smallIconFmt) {
+                    const D2D1_COLOR_F gCol = it.colorRgb >= 0
+                                                  ? RgbColor(it.colorRgb, 0.96f)
+                                                  : (lit ? Accent(0.96f) : Fg(hov ? 0.96f : 0.84f));
+                    brush->SetColor(gCol);
+                    DrawGlyph(target, it.glyph.c_str(), (UINT32)it.glyph.size(),
+                              m_smallIconFmt.get(), icoR, brush);
+                }
+                if (hasBadge && m_tqBadgeFmt) {
+                    const D2D1_RECT_F bR{icoR.right, r.top, r.right - std::round(3.0f * s), r.bottom};
+                    brush->SetColor(it.colorRgb >= 0 ? RgbColor(it.colorRgb, 0.96f)
+                                                     : (lit ? Accent(0.95f) : Fg(0.76f)));
+                    target->DrawText(it.badge.c_str(), (UINT32)it.badge.size(),
+                                     m_tqBadgeFmt.get(), bR, brush, txtOpt);
+                }
+                // Red status dot / count badge (Updates waiting, unread alerts, etc. — matching Extend Island)
+                if (it.dotCount != 0) {
+                    const D2D1_COLOR_F redDot{1.0f, 0.27f, 0.23f, 1.0f};
+                    const float cx = (icoR.left + icoR.right) * 0.5f + std::round(5.5f * s);
+                    const float cy = (icoR.top + icoR.bottom) * 0.5f - std::round(5.5f * s);
+                    if (it.dotCount > 0 && m_tqMiniFmt) {
+                        const float dr = std::round(5.5f * s);
+                        brush->SetColor(redDot);
+                        target->FillEllipse({{cx, cy}, dr, dr}, brush);
+                        const std::wstring cnt = it.dotCount > 9 ? L"9+" : std::to_wstring(it.dotCount);
+                        brush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+                        target->DrawText(cnt.c_str(), (UINT32)cnt.size(), m_tqMiniFmt.get(),
+                                         {cx - dr, cy - dr, cx + dr, cy + dr}, brush, txtOpt);
+                    } else {
+                        const float dr = std::round(3.0f * s);
+                        brush->SetColor(redDot);
+                        target->FillEllipse({{cx, cy}, dr, dr}, brush);
+                    }
+                }
+            }
+        }
+        target->PopAxisAlignedClip();
     }
 
     // ── TAB 6: QUICKSTRIP (configurable grid, single Add-New tile, URL favicons) ─
@@ -84874,6 +87075,50 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
             }
             return false;
         }
+        if (m_activeTab == kTabTimeQuick) {
+            if (hdr > 0 && m_onTimeQuickAction) {
+                auto invokeChild = [&](TimeQuickAction act, int arg = 0, const std::wstring& sArg = {}) {
+                    m_launchingChild = true;
+                    m_onTimeQuickAction(act, arg, sArg);
+                    m_launchingChild = false;
+                };
+                if (hdr == 1) { invokeChild(TimeQuickAction::OpenCalendar); return true; }
+                if (hdr == 2) { invokeChild(TimeQuickAction::OpenWeather); return true; }
+                if (hdr == 3) { invokeChild(TimeQuickAction::OpenBattery); return true; }
+                if (hdr == 4) { invokeChild(TimeQuickAction::OpenPower); return true; }
+                if (hdr == 5) { invokeChild(TimeQuickAction::OpenSettings); return true; }
+                if (hdr == 6) { invokeChild(TimeQuickAction::OpenNotifications); return true; }
+                if (hdr == 7) {
+                    m_onTimeQuickAction(TimeQuickAction::ClearAllNotifs, 0, {});
+                    m_tqNotifScroll = 0;
+                    RefreshTabData(kTabTimeQuick);
+                    return true;
+                }
+                if (hdr == 8) { invokeChild(TimeQuickAction::OpenNetwork); return true; }
+                if (hdr == 9) { invokeChild(TimeQuickAction::OpenBluetooth); return true; }
+                if (hdr == 10) { invokeChild(TimeQuickAction::OpenSound); return true; }
+                if (hdr == 12) { invokeChild(TimeQuickAction::OpenDisplay); return true; }
+                if (hdr >= 20 && hdr < 25) {
+                    const int ni = m_tqNotifScroll + (hdr - 20);
+                    if (ni >= 0 && ni < (int)m_tqSnap.notifApps.size()) {
+                        const std::wstring appId = m_tqSnap.notifApps[ni].appId;
+                        invokeChild(TimeQuickAction::OpenNotifApp, 0, appId);
+                        RefreshTabData(kTabTimeQuick);
+                        return true;
+                    }
+                }
+            }
+            if (row >= 0 && row < (int)m_tqSnap.items.size()) {
+                const TimeQuickItem chosen = m_tqSnap.items[row];
+                if (m_onTimeQuickItemClick) {
+                    m_launchingChild = true;
+                    m_onTimeQuickItemClick(chosen);
+                    m_launchingChild = false;
+                    return true;
+                }
+            }
+            return false;
+        }
         return false;
     }
 
@@ -85406,8 +87651,36 @@ class MediaPanel : public Panel, private DropTarget::Receiver {
     std::function<void(const std::wstring&)> m_onJumpPanel;
     std::function<void()> m_onOpenSettings;
 
+    // Time & Quick Panel (Tab 7) state
+    TimeQuickSnapshot m_tqSnap;
+    TrayBitmapCache m_tqTrayBitmaps;
+    std::vector<KeptAppIcon> m_tqAppIcons;
+    int m_tqNotifScroll = 0;
+    float m_tqScrollX = 0.0f;
+    float m_tqScrollTargetX = 0.0f;
+    bool m_tqBarHover = false;
+    bool m_tqBarDragging = false;
+    float m_tqBarGrabOffset = 0.0f;
+    bool m_launchingChild = false;
+    double m_tqMenuKeepUntil = 0.0;
+    std::function<TimeQuickSnapshot()> m_onQueryTimeQuick;
+    std::function<void(TimeQuickAction, int, const std::wstring&)> m_onTimeQuickAction;
+    std::function<void(const TimeQuickItem&)> m_onTimeQuickItemClick;
+    std::function<void(const std::wstring&, UINT)> m_onTimeQuickTrayMouse;
+    std::function<bool()> m_hasSecondaryPanelOpen;
+    bool m_panelDragArmed = false;
+    bool m_panelDragMoved = false;
+    POINT m_panelDragFrom{}, m_panelDragGrab{};
+    double m_panelDragPlaceX = 0.5;
+    double m_panelDragPlaceY = 0.0;
+    std::function<bool()> m_canFreeDrag;
+    std::function<void(double, double)> m_onFreeDragMove;
+    std::function<void(double, double)> m_onFreeDragFinish;
+    std::function<RECT()> m_onFreeDragWorkArea;
+
     winrt::com_ptr<IDWriteTextFormat> m_titleFmt, m_headerFmt, m_artistFmt, m_albumFmt, m_smallFmt, m_smallTrailFmt, m_smallCenterFmt, m_hwValFmt, m_sourceFmt, m_badgeFmt;
     winrt::com_ptr<IDWriteTextFormat> m_timeLeftFmt, m_timeRightFmt, m_iconFmt, m_smallIconFmt, m_bigIconFmt, m_emptyFmt;
+    winrt::com_ptr<IDWriteTextFormat> m_clockBigFmt, m_clockHeroFmt, m_tqBoldSmallFmt, m_tqBadgeFmt, m_tqMiniFmt;
 };
 // Its panel: the search box (it has the keys as the panel opens), then a
 // row for each app (its icon and name; its star, and a shortcut's folder
@@ -90130,7 +92403,7 @@ class Island final : public DropTarget::Receiver {
     std::shared_ptr<BrightnessJob> m_brightnessJob =
         std::make_shared<BrightnessJob>();
     std::vector<HANDLE> m_brightnessThreads;
-    void ReadBrightnessSoon();
+    void ReadBrightnessSoon(bool force = false);
     void SetBrightness(int level);
     void StartBrightnessThread(LPTHREAD_START_ROUTINE proc);
     void UpdateVolumePercent(IAudioEndpointVolume* volume);
@@ -90696,6 +92969,17 @@ class Island final : public DropTarget::Receiver {
     }
     void OnCollapsedPillSettingChanged() {
         if (!m_main) return;
+        if (g_settings.islandTopBarToggleStyle == 3) {
+            m_topBarExpanded = false;
+            m_topBarAutoForNoti = false;
+            Wh_SetIntValue(L"topIslandBarOpen", 0);
+            if (!m_bannerWanted && m_bannerAmount <= 0.01) {
+                m_appear = 0;
+                m_appearVelocity = 0;
+                m_away = true;
+            }
+            PlaceTopBarBehindPanel();
+        }
         UpdateUsageWatch();
         UpdateWeatherWatch();
         UpdatePrivacyWatch();
@@ -91809,6 +94093,9 @@ class Island final : public DropTarget::Receiver {
     }
 
     bool TopBarEffectivelyOpen() const {
+        if (g_settings.islandTopBarToggleStyle == 3) {
+            return false;
+        }
         return m_topBarExpanded || m_topBarAutoForNoti;
     }
     void PlaceTopBarBehindPanel() {
@@ -91838,29 +94125,37 @@ class Island final : public DropTarget::Receiver {
         return std::clamp(g_settings.islandHudDuration,
                           kHudDurationMin, kHudDurationMax) / 10.0;
     }
+    bool AllowDynamicPillPopupNow() const {
+        if (!IsFullscreenAppOn(CurrentMonitor())) return true;
+        if (IsExclusiveFullscreen()) return false;
+        return g_settings.islandDynamicPillFullscreenPopups;
+    }
     void PrepareDynamicPillForPopup() {
         m_hud.Hide();
         const RECT work = HudWorkArea();
         m_dynamicPill.PrepareWorkArea(work, m_scale);
-        const HudStackSlot slot = ComputeHudStackSlot();
-        const LONG offsetY = (LONG)std::lround(
-            std::clamp(g_settings.islandHudOffsetY, kHudOffsetYMin, kHudOffsetYMax) * m_scale);
-        POINT anchor = slot.anchor;
-        anchor.y += slot.stackUp ? -offsetY : offsetY;
-        m_dynamicPill.SetPopupStackAnchor(anchor, slot.stackUp);
+        m_dynamicPill.PreparePlacement(
+            g_settings.islandFreeDrag && !m_bar && m_notch < 0,
+            m_placeX, m_placeY);
+        const ClusterStackLayout layout = ComputeClusterStackLayout();
+        m_dynamicPill.SetPopupStackAnchor(layout.standalonePopupAnchor,
+                                          layout.anchor.stackUp);
     }
     void ShowHudVolume(int pct, bool muted) {
+        if (!AllowDynamicPillPopupNow()) return;
         PrepareDynamicPillForPopup();
         m_dynamicPill.ShowVolume(pct, muted, HudDurationSec());
         StartAnimating();
     }
     void ShowHudBrightness(int pct) {
+        if (!AllowDynamicPillPopupNow()) return;
         PrepareDynamicPillForPopup();
         m_dynamicPill.ShowBrightness(pct, HudDurationSec());
         StartAnimating();
     }
     void ShowHudAlert(WCHAR glyph, int color, const std::wstring& title,
                       const std::wstring& sub, double durationSec = 2.6) {
+        if (!AllowDynamicPillPopupNow()) return;
         const double dur = durationSec > 0.0 ? HudDurationSec() : 2.6;
         PrepareDynamicPillForPopup();
         m_dynamicPill.ShowAlert(glyph, color, title, sub, dur);
@@ -91912,6 +94207,21 @@ class Island final : public DropTarget::Receiver {
         m_dynamicPill.SetArmHideTimerCallback([this]() {
             ArmDynamicPillHideTimer();
         });
+        m_dynamicPill.SetDragCallbacks(
+            [this](double px, double py) {
+                m_placeX = std::clamp(px, 0.0, 1.0);
+                m_placeY = std::clamp(py, 0.0, 1.0);
+                m_placeVelocityX = m_placeVelocityY = 0.0;
+                Render();
+            },
+            [this](double px, double py) {
+                m_placeX = std::clamp(px, 0.0, 1.0);
+                m_placeY = std::clamp(py, 0.0, 1.0);
+                m_placeVelocityX = m_placeVelocityY = 0.0;
+                SetIslandPlace(SpotPlace() ? m_placeApp : std::wstring(), m_placeX, m_placeY);
+                SyncVerticalOverlayStack(true);
+                SyncUnifiedChrome();
+            });
         m_dynamicPill.SetCallbacks(
             [this]() { ExpandUnifiedIsland(false); },
             [](int step) {
@@ -91936,6 +94246,19 @@ class Island final : public DropTarget::Receiver {
             [this]() { return TopBarEffectivelyOpen(); });
     }
     void ToggleTopBarExpanded() {
+        if (g_settings.islandTopBarToggleStyle == 3) {
+            m_topBarExpanded = false;
+            m_topBarAutoForNoti = false;
+            Wh_SetIntValue(L"topIslandBarOpen", 0);
+            if (m_mediaPanel.IsOpen()) {
+                m_mediaPanel.SetActiveTab(MediaPanel::kTabTimeQuick, true);
+            }
+            PlaceTopBarBehindPanel();
+            SyncVerticalOverlayStack(true);
+            SyncUnifiedChrome();
+            StartAnimating();
+            return;
+        }
         if (m_topBarAutoForNoti && !m_topBarExpanded) {
             m_topBarAutoForNoti = false;
             m_topBarExpanded = false;
@@ -91974,8 +94297,12 @@ class Island final : public DropTarget::Receiver {
         KillDynamicPillHideTimer();
         m_dynamicPill.ClearTrackChange();
         // When opening the Island while unread notifications exist, automatically
-        // open the top Island bar too so the notification list / app badges show.
-        if (!m_topBarExpanded && HasActiveNotification()) {
+        // open the top Island bar too so the notification list / app badges show
+        // (unless Extend Island is embedded or Time & Quick Panel is enabled,
+        // where the notification app icons + red dots already live).
+        if (g_settings.islandTopBarToggleStyle != 3 &&
+            !IsCarouselTabEnabled(MediaPanel::kTabTimeQuick) &&
+            !m_topBarExpanded && HasActiveNotification()) {
             m_topBarAutoForNoti = true;
         }
         if (TopBarEffectivelyOpen()) {
@@ -92013,22 +94340,35 @@ class Island final : public DropTarget::Receiver {
         // Clock & configurable date reusing Clock & Calendar format settings (#6).
         SYSTEMTIME st{};
         GetLocalTime(&st);
-        f.clockTime = FormatClockTime(st, ClockShowsSeconds());
-        const int dateFmt = std::clamp(g_settings.islandDynamicPillDateFormat, 0, 4);
-        if (dateFmt != 4) {
-            WCHAR dbuf[64]{};
-            PCWSTR pat = L"ddd d";
-            if (dateFmt == 1) {
-                pat = g_settings.clockDateOrder == 2 ? L"MM/dd"
-                    : g_settings.clockDateOrder == 3 ? L"MM-dd"
-                                                     : L"dd/MM";
-            } else if (dateFmt == 2) {
-                pat = g_settings.clockDateOrder == 1 ? L"d MMM" : L"MMM d";
-            } else if (dateFmt == 3) {
-                pat = L"dddd d";
+        const bool mirrorClockActive =
+            IsDynamicPillItemEnabled(kDpItemActiveTab) &&
+            m_carouselTab == MediaPanel::kTabTimeQuick;
+        if (mirrorClockActive &&
+            (!m_clockTimeFull.empty() || !m_clockDateFull.empty())) {
+            f.clockTime = m_clockTimeFull;
+            f.clockDate = m_clockDateFull;
+            if (f.clockTime.empty()) {
+                f.clockTime = f.clockDate;
+                f.clockDate.clear();
             }
-            if (GetDateFormatEx(DateLocale(), 0, &st, pat, dbuf, ARRAYSIZE(dbuf), nullptr) > 0) {
-                f.clockDate = dbuf;
+        } else {
+            f.clockTime = FormatClockTime(st, ClockShowsSeconds());
+            const int dateFmt = std::clamp(g_settings.islandDynamicPillDateFormat, 0, 4);
+            if (dateFmt != 4) {
+                WCHAR dbuf[64]{};
+                PCWSTR pat = L"ddd d";
+                if (dateFmt == 1) {
+                    pat = g_settings.clockDateOrder == 2 ? L"MM/dd"
+                        : g_settings.clockDateOrder == 3 ? L"MM-dd"
+                                                         : L"dd/MM";
+                } else if (dateFmt == 2) {
+                    pat = g_settings.clockDateOrder == 1 ? L"d MMM" : L"MMM d";
+                } else if (dateFmt == 3) {
+                    pat = L"dddd d";
+                }
+                if (GetDateFormatEx(DateLocale(), 0, &st, pat, dbuf, ARRAYSIZE(dbuf), nullptr) > 0) {
+                    f.clockDate = dbuf;
+                }
             }
         }
         // Media (Now Playing).
@@ -92124,6 +94464,39 @@ class Island final : public DropTarget::Receiver {
         f.privacyApp = f.camActive ? m_privacy.camera : m_privacy.microphone;
         // Notifications dot.
         f.hasNotification = HasActiveNotification();
+        // Mirror Active-Tab metadata (only reads active tab to keep idle cost 0).
+        f.activeCarouselTab = m_carouselTab;
+        if (IsDynamicPillItemEnabled(kDpItemActiveTab)) {
+            if (m_carouselTab == MediaPanel::kTabFileTray) {
+                f.fileTrayCount = (int)Shelf().size();
+            } else if (m_carouselTab == MediaPanel::kTabClipboard) {
+                f.clipboardCount = (int)I1Modules::Clipboard::Snapshot().size();
+            } else if (m_carouselTab == MediaPanel::kTabBluetooth) {
+                const auto devs = I1Modules::Bluetooth::Snapshot();
+                if (!devs.empty()) {
+                    const I1Modules::Bluetooth::Device* best = &devs[0];
+                    for (const auto& d : devs) {
+                        if (d.battery >= 0) {
+                            best = &d;
+                            break;
+                        }
+                    }
+                    std::wstring shortName = best->name;
+                    if (shortName.size() > 11) {
+                        shortName = shortName.substr(0, 10) + L"\u2026";
+                    }
+                    if (best->battery >= 0) {
+                        f.btSummary = shortName + L" " + std::to_wstring(best->battery) + L"%";
+                    } else if (devs.size() > 1) {
+                        f.btSummary = std::to_wstring(devs.size()) + L" BT";
+                    } else {
+                        f.btSummary = shortName;
+                    }
+                }
+            } else if (m_carouselTab == MediaPanel::kTabQuickStrip) {
+                f.quickStripCount = QuickStripFilledCount();
+            }
+        }
         return f;
     }
     void SyncUnifiedChrome() {
@@ -92151,6 +94524,9 @@ class Island final : public DropTarget::Receiver {
         const bool pillWanted =
             canShow && g_settings.islandCollapsedPill && !panelCoveringPill &&
             !AnySecondaryPanelOpen() && !m_bannerWanted && m_bannerAmount <= 0.01;
+        m_dynamicPill.PreparePlacement(
+            g_settings.islandFreeDrag && !m_bar && m_notch < 0,
+            m_placeX, m_placeY);
         DynamicPillFeed feed;
         if (pillWanted || m_dynamicPill.IsVisible()) {
             feed = BuildDynamicPillFeed();
@@ -92334,6 +94710,26 @@ class Island final : public DropTarget::Receiver {
         bool stackUp = false;
     };
 
+    struct ClusterAnchor {
+        RECT work{};
+        LONG cx = 0;
+        LONG baseEdgeY = 0;
+        bool stackUp = false;
+        bool freeDrag = false;
+        bool topBarShown = false;
+        bool basePillShown = false;
+    };
+
+    struct ClusterStackLayout {
+        ClusterAnchor anchor;
+        bool hasBase = false;
+        LONG colHalf = 0;
+        LONG mediaPanelAnchorY = 0;
+        LONG secondaryPanelAnchorY = 0;
+        POINT standalonePopupAnchor{};
+        bool popupHasPredecessor = false;
+    };
+
     LONG PanelStackGapScaled() const {
         return (LONG)std::lround(
             std::clamp(g_settings.islandDefaultPanelGap, kDefaultPanelGapMin,
@@ -92341,51 +94737,85 @@ class Island final : public DropTarget::Receiver {
             m_scale);
     }
 
-    // Computes base column center (cx), direction (stackUp), and edge Y after
-    // Slot 0 (Island pill/bar + morphed banner) and any Placed Banner in column.
-    bool ComputeBaseStackEdge(LONG* outCx,
-                              LONG* outEdgeY,
-                              bool* outStackUp,
-                              LONG* outColHalf) const {
-        const RECT work = HudWorkArea();
-        const bool islandShown = !m_minimized && m_visible && !m_away &&
-                                 !TopBarSuppressed() &&
-                                 !m_vertical && (m_pill.right > m_pill.left);
+    // Single source of truth for the cluster's base anchor (cx, baseEdgeY, stackUp).
+    ClusterAnchor ComputeClusterAnchor() const {
+        ClusterAnchor a;
+        a.work = HudWorkArea();
+        a.freeDrag = g_settings.islandFreeDrag && !m_bar && m_notch < 0;
         const bool pillMode = CollapsedPillActive();
-        const bool pillShown =
-            !islandShown && pillMode && !m_unifiedExpanded && m_dynamicPill.IsVisible();
-        const bool stackUp = islandShown
-                                 ? (!m_bar && AtBottom())
-                                 : (pillMode && m_dynamicPill.IsAtBottom());
+        a.topBarShown = !m_minimized && m_visible && !m_away &&
+                        !TopBarSuppressed() &&
+                        !m_vertical && (m_pill.right > m_pill.left);
+        a.basePillShown = !a.topBarShown && pillMode && !m_unifiedExpanded &&
+                          m_dynamicPill.IsVisible() && m_dynamicPill.IsBaseWanted();
+        // Unified vertical growth direction for the entire cluster.
+        a.stackUp = a.freeDrag      ? (m_placeY > 0.5)
+                  : a.topBarShown   ? (!m_bar && AtBottom())
+                  : pillMode        ? m_dynamicPill.IsAtBottom()
+                                    : (!m_bar && AtBottom());
+
         const LONG workCx =
-            (work.right > work.left)
-                ? ((work.left + work.right) / 2)
+            (a.work.right > a.work.left)
+                ? ((a.work.left + a.work.right) / 2)
                 : (m_position.x +
                    (LONG)std::lround((m_pill.left + m_pill.right) * 0.5f));
-        LONG cx =
-            islandShown
-                ? (m_position.x +
-                   (LONG)std::lround((m_pill.left + m_pill.right) * 0.5f))
-                : workCx;
-        if (!islandShown && pillMode) {
-            cx = m_dynamicPill.AnchorCenterForExpanded(m_scale).x;
+        const int marginPx =
+            UnifiedIslandMode()
+                ? std::clamp(g_settings.islandDynamicPillMargin,
+                             kDynamicPillMarginMin, kDynamicPillMarginMax)
+                : 10;
+        const LONG edgeOff = (LONG)std::lround((float)marginPx * m_scale);
+
+        if (a.topBarShown) {
+            a.cx = m_position.x +
+                   (LONG)std::lround((m_pill.left + m_pill.right) * 0.5f);
+            a.baseEdgeY = a.stackUp
+                              ? (m_position.y + (LONG)std::floor(m_pill.top))
+                              : (m_position.y + (LONG)std::ceil(m_pill.bottom));
+        } else if (pillMode) {
+            const POINT pa = m_dynamicPill.AnchorCenterForExpanded(m_scale);
+            a.cx = pa.x;
+            a.baseEdgeY = pa.y;
+        } else if (a.freeDrag && a.work.right > a.work.left &&
+                   a.work.bottom > a.work.top) {
+            const float margin = (float)edgeOff;
+            const float roomW = std::max(0.0f, (float)(a.work.right - a.work.left) - margin * 2.0f);
+            const float roomH = std::max(0.0f, (float)(a.work.bottom - a.work.top) - margin * 2.0f);
+            a.cx = a.work.left + (LONG)std::lround(margin + (float)std::clamp(m_placeX, 0.0, 1.0) * roomW);
+            a.baseEdgeY = a.work.top + (LONG)std::lround(margin + (float)std::clamp(m_placeY, 0.0, 1.0) * roomH);
+        } else {
+            a.cx = workCx;
+            a.baseEdgeY = a.stackUp
+                              ? ((a.work.bottom > a.work.top ? a.work.bottom : 0) - edgeOff)
+                              : ((a.work.bottom > a.work.top ? a.work.top : 0) + edgeOff);
         }
-        const LONG colHalf = (LONG)std::lround(160 * m_scale);
+        return a;
+    }
+
+    // Single-pass deterministic vertical stack layout used identically by
+    // Frame 0 (PanelPlace / PrepareDynamicPillForPopup) and Frame 1+ (SyncVerticalOverlayStack).
+    ClusterStackLayout ComputeClusterStackLayout() const {
+        ClusterStackLayout out;
+        out.anchor = ComputeClusterAnchor();
+        const RECT& work = out.anchor.work;
+        const LONG cx = out.anchor.cx;
+        const bool stackUp = out.anchor.stackUp;
+        out.colHalf = (LONG)std::lround(160 * m_scale);
         const LONG workMidY =
             (work.bottom > work.top) ? ((work.top + work.bottom) / 2) : 0;
 
-        RECT items[8]{};
-        size_t count = 0;
-        auto pushItem = [&](const RECT& r) {
-            if (count < std::size(items) && r.right > r.left &&
+        RECT baseItems[8]{};
+        size_t baseCount = 0;
+        auto pushBase = [&](const RECT& r) {
+            if (baseCount < std::size(baseItems) && r.right > r.left &&
                 r.bottom > r.top) {
-                items[count++] = r;
+                baseItems[baseCount++] = r;
             }
         };
 
-        // Slot 0: Island pill/bar (already includes non-placed morphed banner),
-        // or the collapsed Dynamic Island pill when unified Island is collapsed.
-        if (islandShown) {
+        // Slot 0: visible Extend Island bar/pill, or resting Dynamic Island pill
+        // (never a standalone popup).
+        if (out.anchor.topBarShown) {
             RECT islandRect = m_anchorPillScreenRect;
             if (islandRect.right <= islandRect.left ||
                 islandRect.bottom <= islandRect.top) {
@@ -92399,12 +94829,12 @@ class Island final : public DropTarget::Receiver {
                 islandRect.bottom =
                     m_position.y + (LONG)std::ceil(BarShapeBottom());
             }
-            pushItem(islandRect);
-        } else if (pillShown) {
-            pushItem(m_dynamicPill.RestPillScreenRect());
+            pushBase(islandRect);
+        } else if (out.anchor.basePillShown) {
+            pushBase(m_dynamicPill.RestPillScreenRect());
         }
 
-        // Placed notification banner when occupying the same column.
+        // Placed notification banner when occupying the same column & half.
         if (m_bannerAmount > 0.01 && !m_away && BannerPlaced()) {
             const D2D1_RECT_F br = BannerRect();
             if (br.right > br.left && br.bottom > br.top) {
@@ -92414,130 +94844,126 @@ class Island final : public DropTarget::Receiver {
                     m_position.x + (LONG)std::ceil(br.right),
                     m_position.y + (LONG)std::ceil(br.bottom)};
                 const bool inColumn =
-                    (bRect.left < cx + colHalf) && (bRect.right > cx - colHalf);
+                    (bRect.left < cx + out.colHalf) && (bRect.right > cx - out.colHalf);
                 const bool sameHalf =
                     (work.bottom <= work.top) ||
                     (stackUp ? (bRect.bottom > workMidY)
                              : (bRect.top < workMidY));
                 if (inColumn && sameHalf) {
-                    pushItem(bRect);
+                    pushBase(bRect);
                 }
             }
         }
 
-        LONG edgeY;
-        if (count == 0) {
-            if (!islandShown && pillMode) {
-                edgeY = m_dynamicPill.AnchorCenterForExpanded(m_scale).y;
-            } else {
-                const int marginPx =
-                    UnifiedIslandMode()
-                        ? std::clamp(g_settings.islandDynamicPillMargin,
-                                     kDynamicPillMarginMin, kDynamicPillMarginMax)
-                        : 10;
-                const LONG edgeOff = (LONG)std::lround((float)marginPx * m_scale);
-                edgeY = stackUp ? ((work.bottom > work.top ? work.bottom : 0) - edgeOff)
-                                : ((work.bottom > work.top ? work.top : 0) + edgeOff);
+        LONG cursorY = out.anchor.baseEdgeY;
+        bool hasPredecessor = false;
+        if (baseCount > 0) {
+            cursorY = stackUp ? baseItems[0].top : baseItems[0].bottom;
+            for (size_t i = 1; i < baseCount; ++i) {
+                cursorY = stackUp ? std::min(cursorY, baseItems[i].top)
+                                  : std::max(cursorY, baseItems[i].bottom);
             }
-        } else {
-            edgeY = stackUp ? items[0].top : items[0].bottom;
-            for (size_t i = 1; i < count; ++i) {
-                edgeY = stackUp ? std::min(edgeY, items[i].top)
-                                : std::max(edgeY, items[i].bottom);
-            }
+            hasPredecessor = true;
         }
-        *outCx = cx;
-        *outEdgeY = edgeY;
-        *outStackUp = stackUp;
-        *outColHalf = colHalf;
-        return islandShown || pillShown;
-    }
+        out.hasBase = out.anchor.topBarShown || out.anchor.basePillShown;
 
-    // Walks the user-configured vertical overlay stack (Island -> g_overlayStackOrder)
-    // in a single pass, updating both open Panel(s) and IslandHud cleanly.
-    void SyncVerticalOverlayStack(bool forceHudRender = false) {
-        LONG cx = 0;
-        LONG cursorY = 0;
-        bool stackUp = false;
-        LONG colHalf = 0;
-        const bool islandShown =
-            ComputeBaseStackEdge(&cx, &cursorY, &stackUp, &colHalf);
         const LONG panelGap = PanelStackGapScaled();
+        const LONG hudOffsetY = (LONG)std::lround(
+            std::clamp(g_settings.islandHudOffsetY, kHudOffsetYMin, kHudOffsetYMax) *
+            m_scale);
 
+        // Slots 1..2: walk g_overlayStackOrder in exact user order.
         for (int slotId : g_overlayStackOrder) {
             if (slotId == kStackSlotDashboard) {
-                const LONG targetPanelY =
-                    islandShown
+                out.mediaPanelAnchorY =
+                    hasPredecessor
                         ? (stackUp ? (cursorY - panelGap) : (cursorY + panelGap))
-                        : cursorY;
-                for (Panel* p : Panels()) {
-                    if (!p || p->IsWindowed()) continue;
-                    if ((islandShown || (UnifiedIslandMode() && p == &m_mediaPanel)) &&
-                        p->IsOpen()) {
-                        const bool bottomMediaVsTopBar =
-                            (p == &m_mediaPanel) && CollapsedPillActive() &&
-                            m_dynamicPill.IsAtBottom() && !stackUp;
-                        const RECT pr = p->AnchorScreenRect();
-                        const bool inCol =
-                            (p == &m_mediaPanel) || !m_bar ||
-                            (pr.right <= pr.left) ||
-                            (pr.left < cx + colHalf && pr.right > cx - colHalf);
-                        if (inCol && !bottomMediaVsTopBar) {
-                            p->SetStackAnchorY(targetPanelY);
-                        }
+                        : out.anchor.baseEdgeY;
+                if (m_mediaPanel.AnchorVisible() &&
+                    (stackUp ? m_mediaPanel.AnchorUp() : m_mediaPanel.AnchorDown())) {
+                    const RECT pr = m_mediaPanel.AnchorScreenRect();
+                    if (pr.right > pr.left && pr.bottom > pr.top &&
+                        pr.left < cx + out.colHalf && pr.right > cx - out.colHalf) {
+                        cursorY = stackUp ? std::min(cursorY, pr.top)
+                                          : std::max(cursorY, pr.bottom);
+                        hasPredecessor = true;
                     }
-                    if (!p->AnchorVisible()) continue;
+                }
+                out.secondaryPanelAnchorY =
+                    hasPredecessor
+                        ? (stackUp ? (cursorY - panelGap) : (cursorY + panelGap))
+                        : out.anchor.baseEdgeY;
+                for (const Panel* p : Panels()) {
+                    if (!p || p == &m_mediaPanel || !p->AnchorVisible()) continue;
                     if (stackUp ? !p->AnchorUp() : !p->AnchorDown()) continue;
                     const RECT pr = p->AnchorScreenRect();
                     if (pr.right <= pr.left || pr.bottom <= pr.top) continue;
-                    if (pr.left < cx + colHalf && pr.right > cx - colHalf) {
+                    if (pr.left < cx + out.colHalf && pr.right > cx - out.colHalf) {
                         cursorY = stackUp ? std::min(cursorY, pr.top)
                                           : std::max(cursorY, pr.bottom);
+                        hasPredecessor = true;
                     }
                 }
             } else if (slotId == kStackSlotPopup) {
+                out.popupHasPredecessor = hasPredecessor;
+                // Only apply stack spacing offset when a visible element precedes the popup;
+                // standalone popups (e.g. in fullscreen/games) sit cleanly at baseEdgeY.
+                const LONG popY =
+                    hasPredecessor
+                        ? (cursorY + (stackUp ? -hudOffsetY : hudOffsetY))
+                        : out.anchor.baseEdgeY;
+                out.standalonePopupAnchor = {cx, popY};
                 if (m_dynamicPill.IsStandalonePopup()) {
-                    const LONG offsetY = (LONG)std::lround(
-                        std::clamp(g_settings.islandHudOffsetY, kHudOffsetYMin, kHudOffsetYMax) *
-                        m_scale);
-                    const LONG popAnchorY = cursorY + (stackUp ? -offsetY : offsetY);
-                    m_dynamicPill.SetPopupStackAnchor({cx, popAnchorY}, stackUp);
                     const RECT hr = m_dynamicPill.PillScreenRect();
                     if (hr.right > hr.left && hr.bottom > hr.top) {
                         cursorY = stackUp ? std::min(cursorY, hr.top)
                                           : std::max(cursorY, hr.bottom);
+                        hasPredecessor = true;
                     }
                 }
             }
+        }
+        return out;
+    }
+
+    // Walks the unified ClusterStackLayout in a single pass, syncing all open
+    // panels and standalone popups with exact Frame 0 == Frame 1+ parity.
+    void SyncVerticalOverlayStack(bool /*forceHudRender*/ = false) {
+        const ClusterStackLayout layout = ComputeClusterStackLayout();
+        const LONG cx = layout.anchor.cx;
+        const bool stackUp = layout.anchor.stackUp;
+        const LONG colHalf = layout.colHalf;
+
+        if (m_mediaPanel.IsOpen() && !m_mediaPanel.IsWindowed()) {
+            const bool bottomMediaVsTopBar =
+                !layout.anchor.freeDrag && CollapsedPillActive() &&
+                m_dynamicPill.IsAtBottom() && !stackUp;
+            if ((layout.hasBase || UnifiedIslandMode()) && !bottomMediaVsTopBar) {
+                m_mediaPanel.SetStackAnchorY(layout.mediaPanelAnchorY);
+            }
+        }
+        for (Panel* p : Panels()) {
+            if (!p || p == &m_mediaPanel || p->IsWindowed() || !p->IsOpen()) continue;
+            if (layout.hasBase || m_mediaPanel.IsOpen()) {
+                const RECT pr = p->AnchorScreenRect();
+                const bool inCol =
+                    m_mediaPanel.IsOpen() || !m_bar ||
+                    (pr.right <= pr.left) ||
+                    (pr.left < cx + colHalf && pr.right > cx - colHalf);
+                if (inCol) {
+                    p->SetStackAnchorY(layout.secondaryPanelAnchorY);
+                }
+            }
+        }
+        if (m_dynamicPill.IsStandalonePopup()) {
+            m_dynamicPill.SetPopupStackAnchor(layout.standalonePopupAnchor, stackUp);
         }
     }
 
-    // Computes Popup (IslandHud) slot position along g_overlayStackOrder.
+    // Computes Popup (IslandHud) slot position from the unified stack layout.
     HudStackSlot ComputeHudStackSlot() const {
-        LONG cx = 0;
-        LONG cursorY = 0;
-        bool stackUp = false;
-        LONG colHalf = 0;
-        ComputeBaseStackEdge(&cx, &cursorY, &stackUp, &colHalf);
-
-        for (int slotId : g_overlayStackOrder) {
-            if (slotId == kStackSlotPopup) {
-                break;
-            }
-            if (slotId == kStackSlotDashboard) {
-                for (const Panel* p : Panels()) {
-                    if (!p || !p->AnchorVisible()) continue;
-                    if (stackUp ? !p->AnchorUp() : !p->AnchorDown()) continue;
-                    const RECT pr = p->AnchorScreenRect();
-                    if (pr.right <= pr.left || pr.bottom <= pr.top) continue;
-                    if (pr.left < cx + colHalf && pr.right > cx - colHalf) {
-                        cursorY = stackUp ? std::min(cursorY, pr.top)
-                                          : std::max(cursorY, pr.bottom);
-                    }
-                }
-            }
-        }
-        return {{cx, cursorY}, stackUp};
+        const ClusterStackLayout layout = ComputeClusterStackLayout();
+        return {layout.standalonePopupAnchor, layout.anchor.stackUp};
     }
 
     POINT HudAnchorPoint() {
@@ -92781,6 +95207,649 @@ class Island final : public DropTarget::Receiver {
     Panel* m_defaultPanel = nullptr;
     bool m_defaultPanelAuto = false;
     bool m_defaultPanelDismissed = false;
+    bool m_openingBeneathMedia = false;
+    bool m_tqRadiosAsked = false;
+
+    static WCHAR TimeQuickFallbackGlyph(IslandItem item) {
+        switch (item) {
+            case IslandItem::Network:        return 0xE701;
+            case IslandItem::Volume:         return 0xE767;
+            case IslandItem::Battery:        return 0xE83F;
+            case IslandItem::Brightness:     return 0xE706;
+            case IslandItem::Bell:           return 0xEA8F;
+            case IslandItem::Power:          return 0xE7E8;
+            case IslandItem::Weather:        return 0xE753;
+            case IslandItem::Timer:
+            case IslandItem::Countdown:      return 0xE916;
+            case IslandItem::UsageCpu:
+            case IslandItem::UsageCpuTemp:   return 0xE950;
+            case IslandItem::UsageRam:       return 0xE964;
+            case IslandItem::UsageGpu:
+            case IslandItem::UsageVram:
+            case IslandItem::UsageGpuTemp:   return 0xE7F4;
+            case IslandItem::NetSpeed:       return 0xE701;
+            case IslandItem::AiUsage:        return kGlyphAiUsage;
+            case IslandItem::Notes:          return 0xE70B;
+            case IslandItem::Tasks:          return 0xE73A;
+            case IslandItem::Shortcuts:      return 0xE765;
+            case IslandItem::Updates:        return 0xE895;
+            case IslandItem::Profiles:       return 0xE77B;
+            case IslandItem::Drives:         return 0xEDA2;
+            case IslandItem::RecycleBin:     return 0xE74D;
+            case IslandItem::Launcher:       return 0xE721;
+            case IslandItem::Shelf:          return 0xE7B8;
+            case IslandItem::Commands:       return 0xE756;
+            case IslandItem::Desktops:       return 0xE7F4;
+            case IslandItem::Folders:        return 0xE8B7;
+            case IslandItem::Wallpaper:      return 0xEB9F;
+            case IslandItem::InputMethod:    return 0xE765;
+            case IslandItem::Microphone:
+            case IslandItem::PrivacyMicrophone: return 0xE720;
+            case IslandItem::PrivacyCamera:  return 0xE714;
+            case IslandItem::PrivacyLocation:return 0xE81D;
+            case IslandItem::Lyrics:         return 0xE8D6;
+            case IslandItem::ThemeSwitch:    return 0xE793;
+            case IslandItem::Overflow:       return 0xE712;
+            case IslandItem::SettingsBubble: return kGlyphSettings;
+            default:                         return 0xE737;
+        }
+    }
+
+    static std::wstring TimeQuickFallbackLabel(IslandItem item) {
+        switch (item) {
+            case IslandItem::Network:        return Tr(L"Control Center", L"Central de Controle");
+            case IslandItem::Volume:         return Tr(L"Volume", L"Volume");
+            case IslandItem::Battery:        return Tr(L"Battery", L"Bateria");
+            case IslandItem::Brightness:     return Tr(L"Brightness", L"Brilho");
+            case IslandItem::Bell:           return Tr(L"Notifications", L"Notifica\u00E7\u00F5es");
+            case IslandItem::Power:          return Tr(L"Power", L"Energia");
+            case IslandItem::Weather:        return Tr(L"Weather", L"Clima");
+            case IslandItem::Timer:          return Tr(L"Timer", L"Timer");
+            case IslandItem::Countdown:      return Tr(L"Countdown", L"Contagem");
+            case IslandItem::UsageCpu:       return L"CPU";
+            case IslandItem::UsageCpuTemp:   return Tr(L"CPU Temp", L"Temp CPU");
+            case IslandItem::UsageRam:       return L"RAM";
+            case IslandItem::UsageGpu:       return L"GPU";
+            case IslandItem::UsageVram:      return L"VRAM";
+            case IslandItem::UsageGpuTemp:   return Tr(L"GPU Temp", L"Temp GPU");
+            case IslandItem::NetSpeed:       return Tr(L"Network", L"Rede");
+            case IslandItem::AiUsage:        return Tr(L"AI Usage", L"Uso de IA");
+            case IslandItem::Notes:          return Tr(L"Notes", L"Notas");
+            case IslandItem::Tasks:          return Tr(L"Tasks", L"Tarefas");
+            case IslandItem::Shortcuts:      return Tr(L"Shortcuts", L"Atalhos");
+            case IslandItem::Updates:        return Tr(L"Updates", L"Atualiza\u00E7\u00F5es");
+            case IslandItem::Profiles:       return Tr(L"Profiles", L"Perfis");
+            case IslandItem::Drives:         return Tr(L"Drives", L"Unidades");
+            case IslandItem::RecycleBin:     return Tr(L"Recycle Bin", L"Lixeira");
+            case IslandItem::Launcher:       return Tr(L"Launcher", L"Launcher");
+            case IslandItem::Shelf:          return Tr(L"File Tray", L"Bandeja");
+            case IslandItem::Commands:       return Tr(L"Commands", L"Comandos");
+            case IslandItem::Desktops:       return Tr(L"Desktops", L"\u00C1reas de trabalho");
+            case IslandItem::Folders:        return Tr(L"Folders", L"Pastas");
+            case IslandItem::Wallpaper:      return Tr(L"Wallpaper", L"Papel de parede");
+            case IslandItem::InputMethod:    return Tr(L"Keyboard", L"Teclado");
+            case IslandItem::Microphone:     return Tr(L"Microphone", L"Microfone");
+            case IslandItem::Lyrics:         return Tr(L"Lyrics", L"Letras");
+            case IslandItem::ThemeSwitch:    return Tr(L"Theme", L"Tema");
+            case IslandItem::Overflow:       return Tr(L"System Tray", L"Bandeja do sistema");
+            case IslandItem::KomorebiLayout: return L"Komorebi";
+            case IslandItem::WorldClock:     return Tr(L"World Clock", L"Rel\u00F3gio mundial");
+            default:                         return L"";
+        }
+    }
+
+    bool IsTimeQuickItemActive(IslandItem item) const {
+        switch (item) {
+            case IslandItem::Network:
+            case IslandItem::Volume:
+            case IslandItem::Battery:
+            case IslandItem::Brightness:     return m_control.IsOpen();
+            case IslandItem::Bell:           return m_notifications.IsOpen();
+            case IslandItem::Power:          return m_power.IsOpen();
+            case IslandItem::Weather:        return m_weatherPanel.IsOpen();
+            case IslandItem::Updates:        return m_updatesPanel.IsOpen();
+            case IslandItem::Profiles:       return m_profilesPanel.IsOpen();
+            case IslandItem::Drives:         return m_drivesPanel.IsOpen();
+            case IslandItem::Overflow:       return m_trayListPanel.IsOpen();
+            case IslandItem::InputMethod:    return m_keyboardPanel.IsOpen();
+            case IslandItem::Desktops:       return m_desktopsPanel.IsOpen();
+            case IslandItem::Folders:        return m_foldersPanel.IsOpen();
+            case IslandItem::Wallpaper:      return m_wallpaperPanel.IsOpen();
+            case IslandItem::KomorebiLayout: return m_komorebiPanel.IsOpen();
+            case IslandItem::RecycleBin:     return m_recyclePanel.IsOpen();
+            case IslandItem::Timer:
+            case IslandItem::Countdown:      return m_timerPanel.IsOpen();
+            case IslandItem::Lyrics:         return m_lyricsPanel.IsOpen();
+            case IslandItem::AiUsage:        return m_aiUsagePanel.IsOpen();
+            case IslandItem::Commands:       return m_commandsPanel.IsOpen();
+            case IslandItem::Shelf:          return m_shelfPanel.IsOpen();
+            case IslandItem::Launcher:       return m_launcherPanel.IsOpen();
+            case IslandItem::Notes:          return m_notesPanel.IsOpen();
+            case IslandItem::Tasks:          return m_tasksPanel.IsOpen();
+            case IslandItem::Shortcuts:      return m_shortcutsPanel.IsOpen();
+            case IslandItem::UsageCpu:
+            case IslandItem::UsageRam:
+            case IslandItem::UsageGpu:
+            case IslandItem::UsageVram:
+            case IslandItem::UsageGpuTemp:
+            case IslandItem::UsageCpuTemp:
+            case IslandItem::NetSpeed:       return m_usagePanel.IsOpen();
+            default:                         return false;
+        }
+    }
+
+    static TimeQuickGroup ClassifyTimeQuickGroup(IslandItem item) {
+        switch (item) {
+            case IslandItem::Network:
+            case IslandItem::Volume:
+            case IslandItem::Battery:
+            case IslandItem::Brightness:
+            case IslandItem::Microphone:
+            case IslandItem::PrivacyMicrophone:
+            case IslandItem::PrivacyCamera:
+            case IslandItem::PrivacyLocation:
+            case IslandItem::InputMethod:
+            case IslandItem::ThemeSwitch:
+            case IslandItem::Power:
+            case IslandItem::QuickAction:
+                return TimeQuickGroup::Controls;
+            case IslandItem::TrayIcon:
+            case IslandItem::Overflow:
+                return TimeQuickGroup::Tray;
+            case IslandItem::SettingsBubble:
+                return TimeQuickGroup::Settings;
+            default:
+                return TimeQuickGroup::Utilities;
+        }
+    }
+
+    TimeQuickSnapshot BuildTimeQuickSnapshot() {
+        if (m_clock.empty()) UpdateClock();
+        Layout();
+        TimeQuickSnapshot snap;
+        snap.clockTime = m_clockTimeFull;
+        snap.clockDate = m_clockDateFull;
+        if (snap.clockTime.empty() && snap.clockDate.empty()) {
+            SYSTEMTIME st{};
+            GetLocalTime(&st);
+            snap.clockTime = FormatClockTime(st, ClockShowsSeconds());
+        }
+        snap.privacyMic = !m_privacy.microphone.empty();
+        snap.privacyCam = !m_privacy.camera.empty();
+        snap.hasUnread = HasActiveNotification();
+
+        // Weather Glance data
+        const WeatherData w = GetWeather();
+        snap.weatherValid = w.valid;
+        if (w.valid) {
+            snap.weatherGlyph = WeatherGlyphOf(w.code, w.day);
+            snap.weatherTemp = Degrees(w.temperature);
+            snap.weatherCity = w.city;
+        } else {
+            snap.weatherGlyph = 0xE753;
+        }
+
+        // Battery Glance data
+        if (m_batteryLevel < 0) UpdateBatteryPercent();
+        snap.batteryPct = m_batteryLevel;
+        snap.batteryCharging = m_batteryOnPower;
+        snap.batteryLow = (m_batteryLevel >= 0 && m_batteryLevel <= m_batteryLowLevel && !m_batteryOnPower);
+        if (m_batteryLevel >= 0) {
+            snap.batteryGlyph = {BatteryGlyphFor(m_batteryLevel, m_batteryOnPower)};
+        }
+
+        // Volume Glance data
+        if (auto vol = GetVolume(nullptr)) {
+            float lv = 0.0f;
+            BOOL mu = FALSE;
+            if (SUCCEEDED(vol->GetMasterVolumeLevelScalar(&lv))) {
+                vol->GetMute(&mu);
+                snap.volumePct = (int)std::lround(std::clamp(lv, 0.0f, 1.0f) * 100.0f);
+                snap.volumeMuted = (mu != FALSE);
+            }
+        }
+
+        // Brightness Glance data (trigger async read even if top-bar brightness is off)
+        if (m_brightness < 0 || (NowSeconds() - m_brightnessReadAt) > 15.0) {
+            ReadBrightnessSoon(true);
+        }
+        snap.brightnessPct = m_brightness;
+
+        // Connection Glance data: Network (Wi-Fi / LAN) & Bluetooth
+        snap.netOnline = (m_netState == NetState::Online);
+        snap.netWifi = m_netWifi;
+        snap.netGlyph = !m_networkGlyph.empty()
+                            ? m_networkGlyph
+                            : std::wstring{m_netWifi ? kGlyphWifi[m_netBars] : kGlyphEthernet};
+        if (m_netState == NetState::Online) {
+            snap.netLabel = m_netWifi
+                                ? (!m_wifiName.empty() ? m_wifiName : std::wstring(L"Wi-Fi"))
+                                : std::wstring(L"LAN");
+        } else if (m_netState == NetState::Connecting) {
+            snap.netLabel = L"...";
+        } else if (m_netState == NetState::NoInternet) {
+            snap.netLabel = Tr(L"No net", L"Sem rede");
+        } else {
+            snap.netLabel = Tr(L"Off", L"Off");
+        }
+
+        I1Modules::Bluetooth::Wake(false);
+        const auto btDevs = I1Modules::Bluetooth::Snapshot();
+        const int btRadio = m_control.RadioState(1);
+        if (btRadio < 0 && !m_tqRadiosAsked) {
+            m_tqRadiosAsked = true;
+            m_control.ReadRadios();
+        }
+        snap.btConnected = !btDevs.empty();
+        snap.btOn = (btRadio == 1) || snap.btConnected;
+        if (btDevs.size() == 1) {
+            if (btDevs[0].battery >= 0) {
+                snap.btLabel = std::to_wstring(btDevs[0].battery) + L"%";
+            } else {
+                snap.btLabel = btDevs[0].name;
+            }
+            snap.btDetail = btDevs[0].name;
+        } else if (btDevs.size() > 1) {
+            snap.btLabel = std::to_wstring(btDevs.size()) + L" dev";
+        } else if (btRadio == 0) {
+            snap.btLabel = Tr(L"Off", L"Off");
+        } else {
+            snap.btLabel = L"BT";
+        }
+
+        // Open-panel highlight states
+        snap.weatherOpen = m_weatherPanel.IsOpen();
+        snap.powerOpen = m_power.IsOpen();
+        snap.notifOpen = m_notifications.IsOpen();
+        snap.netOpen = m_control.IsOpen() && m_control.ShowingControl(ControlId::Network);
+        snap.btOpen = m_control.IsOpen() && m_control.ShowingControl(ControlId::Bluetooth);
+
+        // Live Notifications grouped by app (icon + red dot/count badge, matching Island)
+        auto addOrMergeApp = [&](const std::wstring& appId,
+                                 const std::wstring& appName,
+                                 const std::wstring& title,
+                                 const std::wstring& text,
+                                 int addCount) {
+            if (appId.empty()) return;
+            for (auto& existing : snap.notifApps) {
+                if (SameNotificationApp(existing.appId, appId)) {
+                    existing.count += addCount;
+                    if (existing.latestTitle.empty() && !title.empty()) existing.latestTitle = title;
+                    if (existing.latestText.empty() && !text.empty()) existing.latestText = text;
+                    return;
+                }
+            }
+            TimeQuickNotifApp entry;
+            entry.appId = appId;
+            entry.appName = !appName.empty() ? appName : AppDisplayName(appId);
+            entry.latestTitle = title;
+            entry.latestText = text;
+            entry.count = addCount;
+            snap.notifApps.push_back(std::move(entry));
+        };
+        for (const auto& g : m_notifications.GlanceItems(24)) {
+            addOrMergeApp(g.appId, g.appName, g.title, g.text, 1);
+            ++snap.totalNotifCount;
+        }
+        for (const auto& u : m_unreadApps) {
+            bool found = false;
+            for (const auto& existing : snap.notifApps) {
+                if (SameNotificationApp(existing.appId, u.id)) { found = true; break; }
+            }
+            if (!found) {
+                const int cnt = std::max(1, AppCount(u.id));
+                addOrMergeApp(u.id, AppDisplayName(u.id), L"", L"", cnt);
+                snap.totalNotifCount += cnt;
+            }
+        }
+        for (const auto& bId : m_badgeApps) {
+            bool found = false;
+            for (const auto& existing : snap.notifApps) {
+                if (SameNotificationApp(existing.appId, bId)) { found = true; break; }
+            }
+            if (!found) {
+                const int cnt = std::max(1, AppCount(bId));
+                addOrMergeApp(bId, AppDisplayName(bId), L"", L"", cnt);
+                snap.totalNotifCount += cnt;
+            }
+        }
+
+        // Bottom 1-row dock: Pinned Tray + Fold chevron + Unpinned Tray | Extra Extend Island utilities
+        std::vector<TimeQuickItem> utilities;
+        std::vector<TimeQuickItem> pinnedTray;
+        std::vector<TimeQuickItem> unpinnedTray;
+        std::vector<std::wstring> seenTrayKeys;
+        auto hasSeenTray = [&](const std::wstring& k) {
+            return std::find(seenTrayKeys.begin(), seenTrayKeys.end(), k) !=
+                   seenTrayKeys.end();
+        };
+        TimeQuickItem* lastFeature = nullptr;
+
+        auto skipItem = [](IslandItem item) {
+            switch (item) {
+                case IslandItem::None:
+                case IslandItem::Clock:
+                case IslandItem::Minimize:
+                case IslandItem::Line:
+                case IslandItem::TrayPin:
+                case IslandItem::TraySeparator:
+                case IslandItem::Overflow:
+                case IslandItem::Media:
+                case IslandItem::MediaPrevious:
+                case IslandItem::MediaPlayPause:
+                case IslandItem::MediaNext:
+                case IslandItem::Visualizer:
+                case IslandItem::Banner:
+                case IslandItem::BannerOpen:
+                case IslandItem::BannerClose:
+                case IslandItem::BannerMinimize:
+                case IslandItem::BannerCode:
+                case IslandItem::BannerAction:
+                case IslandItem::BannerReply:
+                case IslandItem::ActivityButton:
+                case IslandItem::AppsFold:
+                case IslandItem::FocusedApp:
+                case IslandItem::Pet:
+                // Already elevated to dedicated Glance Cards above:
+                case IslandItem::Network:
+                case IslandItem::Volume:
+                case IslandItem::Battery:
+                case IslandItem::Brightness:
+                case IslandItem::Weather:
+                case IslandItem::Power:
+                case IslandItem::Bell:
+                case IslandItem::SettingsBubble:
+                    return true;
+                default:
+                    return false;
+            }
+        };
+
+        auto firstLine = [](std::wstring s) {
+            const size_t nl = s.find_first_of(L"\r\n");
+            if (nl != std::wstring::npos) s.resize(nl);
+            return s;
+        };
+
+        for (const auto& slot : m_slots) {
+            if (skipItem(slot.item)) continue;
+            if (slot.font == kTrayListFont || slot.font == kPillSeparatorFont ||
+                slot.font == kLyricsFont || slot.font == kVisualizerFont) {
+                continue;
+            }
+            if (slot.item == IslandItem::TrayIcon && slot.font == 4) {
+                if (hasSeenTray(slot.text)) continue;
+                const TrayIcon* ti = FindTrayIcon(slot.text);
+                if (!ti || ti->leaving) continue;
+                seenTrayKeys.push_back(slot.text);
+                TimeQuickItem item;
+                item.item = IslandItem::TrayIcon;
+                item.group = TimeQuickGroup::Tray;
+                item.key = ti->key;
+                item.label = firstLine(TrayIconName(*ti));
+                item.isTray = true;
+                item.trayPinned = IsTrayPinned(ti->key);
+                item.trayIcon = *ti;
+                if (item.trayPinned) pinnedTray.push_back(std::move(item));
+                else unpinnedTray.push_back(std::move(item));
+                lastFeature = nullptr;
+                continue;
+            }
+            // Side text belonging to the immediately preceding feature item (e.g. Shelf count, AI Usage %).
+            if (slot.font == 0 && lastFeature &&
+                lastFeature->item == slot.item &&
+                (lastFeature->action == slot.action ||
+                 (slot.item == IslandItem::AiUsage && slot.action >= kAiWeekAction)) &&
+                !lastFeature->isTray) {
+                std::wstring val = slot.text;
+                if (!val.empty()) {
+                    if (lastFeature->badge.empty()) {
+                        lastFeature->badge = std::move(val);
+                    } else {
+                        lastFeature->badge += L" " + val;
+                    }
+                    if (slot.item == IslandItem::AiUsage) {
+                        const long long nowSec = UnixNow();
+                        const int ag = slot.action >= kAiWeekAction
+                                           ? (slot.action - kAiWeekAction)
+                                           : slot.action;
+                        if (ag >= 0 && ag < kAiAgents && AiUsageKnown(g_aiUsage[ag])) {
+                            const double used = slot.action >= kAiWeekAction
+                                                    ? AiUsedNow(g_aiUsage[ag].week, nowSec)
+                                                    : AiUsedNow(g_aiUsage[ag].session, nowSec);
+                            const int rgb = AiUsageRgb(used);
+                            if (rgb >= 0) lastFeature->colorRgb = rgb;
+                        }
+                    }
+                }
+                continue;
+            }
+            const std::wstring key = SlotKey(slot);
+            TimeQuickItem item;
+            item.item = slot.item;
+            item.group = TimeQuickGroup::Utilities;
+            item.key = key;
+            item.action = slot.action;
+            item.active = IsTimeQuickItemActive(slot.item);
+
+            // Sync QuickAction lit state & Privacy colors & Updates red count dot 1:1 with Extend Island
+            if (slot.item == IslandItem::QuickAction && slot.action >= 0 &&
+                slot.action < (int)ARRAYSIZE(kPillActions)) {
+                item.active = item.active || PillActionLit(kPillActions[slot.action].id);
+            } else if (slot.item == IslandItem::Updates && m_updatesCount > 0) {
+                item.dotCount = m_updatesCount;
+            } else if (slot.item == IslandItem::PrivacyMicrophone) {
+                item.colorRgb = (m_panicMuted || m_privacyMicMuted) ? 0xFF453A : 0xFF9F0A;
+            } else if (slot.item == IslandItem::PrivacyCamera) {
+                item.colorRgb = 0x30D158;
+            } else if (slot.item == IslandItem::PrivacyLocation) {
+                item.colorRgb = 0x0A84FF;
+            }
+
+            if (slot.item == IslandItem::App) {
+                // Unread / badge apps are already shown in the Notifications Hero card above.
+                lastFeature = nullptr;
+                continue;
+            } else if (slot.font == kDesktopsFont) {
+                item.desktopsCount = (int)m_desktops.names.size();
+                item.desktopsCurrent = m_desktops.current;
+            } else if (slot.font == 7 || slot.font == kStackedFont) {
+                // Exact 2-line stacked metric: CPU/RAM/GPU/Temp (font 7), NetSpeed/Timer/Countdown/WorldClock/AI (kStackedFont)
+                const size_t nl = slot.text.find(L'\n');
+                if (nl != std::wstring::npos) {
+                    item.topLine = slot.text.substr(0, nl);
+                    item.botLine = slot.text.substr(nl + 1);
+                } else {
+                    item.botLine = slot.text;
+                }
+                if (slot.item == IslandItem::Timer && slot.action >= 0 &&
+                    slot.action < kTimerModes) {
+                    const TimerMode mode = (TimerMode)slot.action;
+                    const bool rest = (mode == TimerMode::Pomodoro && g_timer.onBreak);
+                    item.colorRgb = rest ? 0x30D158 : 0xFF9F0A;
+                } else if (slot.item == IslandItem::AiUsage &&
+                           slot.action >= kAiCustomAction &&
+                           slot.action < kAiCustomAction + (int)g_aiCustom.size()) {
+                    const long long nowSec = UnixNow();
+                    if (const AiLimit* tight = AiTightCustom(
+                            g_aiCustom[slot.action - kAiCustomAction], nowSec)) {
+                        item.colorRgb = AiUsageRgb(AiUsedNow(*tight, nowSec));
+                    }
+                }
+            } else if (slot.font == kAppIconFont) {
+                item.appIconKey = slot.text;
+                item.glyph = {TimeQuickFallbackGlyph(slot.item)};
+            } else if (slot.font == 8) {
+                // ThemeSwitch half-filled circle glyph (exact Extend Island glyph)
+                item.glyph = {(WCHAR)0xE7A1};
+            } else if (slot.font == 0) {
+                // Pure text item (e.g. InputMethod "ENG"/"VIE", standalone AI Usage text)
+                item.textOnly = true;
+                item.badge = slot.text;
+                if (item.badge.size() > 10) item.badge = item.badge.substr(0, 9) + L"\u2026";
+            } else if (slot.font == 1 && !slot.text.empty()) {
+                item.glyph = slot.text;
+            } else if (slot.font == kNamedItemFont) {
+                item.glyph = {TimeQuickFallbackGlyph(slot.item)};
+                std::wstring val = slot.text;
+                const size_t nl = val.find(L'\n');
+                if (nl != std::wstring::npos) val = val.substr(nl + 1);
+                if (val.size() > 8) val = val.substr(0, 7) + L"\u2026";
+                item.badge = std::move(val);
+            } else {
+                item.glyph = {TimeQuickFallbackGlyph(slot.item)};
+            }
+            if (item.label.empty()) {
+                item.label = firstLine(ItemTip(slot.item, key));
+                if (item.label.empty()) {
+                    item.label = TimeQuickFallbackLabel(slot.item);
+                }
+            }
+            utilities.push_back(std::move(item));
+            lastFeature = &utilities.back();
+        }
+
+        // Always collect live Windows tray icons into Pinned + Fold/Unfold Unpinned
+        for (const auto& icon : m_trayIcons) {
+            if (icon.leaving || hasSeenTray(icon.key)) continue;
+            seenTrayKeys.push_back(icon.key);
+            TimeQuickItem item;
+            item.item = IslandItem::TrayIcon;
+            item.group = TimeQuickGroup::Tray;
+            item.key = icon.key;
+            item.label = firstLine(TrayIconName(icon));
+            item.isTray = true;
+            item.trayPinned = IsTrayPinned(icon.key);
+            item.trayIcon = icon;
+            if (item.trayPinned) pinnedTray.push_back(std::move(item));
+            else unpinnedTray.push_back(std::move(item));
+        }
+
+        auto appendAll = [&](std::vector<TimeQuickItem>& src) {
+            for (auto& x : src) snap.items.push_back(std::move(x));
+        };
+        appendAll(pinnedTray);
+        if (!unpinnedTray.empty()) {
+            TimeQuickItem toggle;
+            toggle.item = IslandItem::Overflow;
+            toggle.group = TimeQuickGroup::Tray;
+            toggle.isTrayToggle = true;
+            toggle.label = TimeQuickFallbackLabel(IslandItem::Overflow);
+            toggle.badge = std::to_wstring(unpinnedTray.size());
+            toggle.active = m_trayListPanel.IsOpen();
+            snap.items.push_back(std::move(toggle));
+        }
+        appendAll(utilities);
+        return snap;
+    }
+
+    void HandleTimeQuickAction(TimeQuickAction act, int arg, const std::wstring& strArg) {
+        auto toggleControlView = [&](ControlId cid, IslandItem anchorItem) {
+            HideGearBubble();
+            if (m_control.IsOpen() && m_control.ShowingControl(cid)) {
+                TogglePanel(m_control, anchorItem);
+                return;
+            }
+            m_control.SetOnly(ControlPanel::Only::View);
+            m_control.ShowControl(cid);
+            if (!m_control.IsOpen()) {
+                TogglePanel(m_control, anchorItem);
+            } else {
+                MovePanel(m_control, anchorItem);
+            }
+        };
+        switch (act) {
+            case TimeQuickAction::OpenCalendar:
+                TogglePanel(m_calendar, IslandItem::Clock);
+                break;
+            case TimeQuickAction::OpenWeather:
+                TogglePanel(m_weatherPanel, IslandItem::Weather);
+                break;
+            case TimeQuickAction::OpenBattery:
+                OnClick(IslandItem::Battery, {});
+                break;
+            case TimeQuickAction::OpenPower:
+                TogglePanel(m_power, IslandItem::Power);
+                break;
+            case TimeQuickAction::OpenSettings:
+                OpenSettingsWindow();
+                break;
+            case TimeQuickAction::OpenNetwork:
+                toggleControlView(ControlId::Network, IslandItem::Network);
+                break;
+            case TimeQuickAction::OpenBluetooth:
+                toggleControlView(ControlId::Bluetooth, IslandItem::Network);
+                break;
+            case TimeQuickAction::OpenNotifications:
+                TogglePanel(m_notifications, IslandItem::Bell);
+                break;
+            case TimeQuickAction::OpenSound:
+                OnClick(IslandItem::Volume, {});
+                break;
+            case TimeQuickAction::OpenDisplay:
+                OnClick(IslandItem::Brightness, {});
+                break;
+            case TimeQuickAction::ToggleMute:
+                m_volWatcher.ToggleMute();
+                break;
+            case TimeQuickAction::SetVolume:
+                if (auto vol = GetVolume(nullptr)) {
+                    const float scalar = std::clamp(arg, 0, 100) / 100.0f;
+                    vol->SetMasterVolumeLevelScalar(scalar, nullptr);
+                    if (arg > 0) vol->SetMute(FALSE, nullptr);
+                    m_volumeGlyph = VolumeGlyph(vol.get());
+                    UpdateVolumePercent(vol.get());
+                }
+                break;
+            case TimeQuickAction::StepVolume:
+                m_volWatcher.AdjustStep(arg);
+                break;
+            case TimeQuickAction::SetBrightness:
+                SetBrightness(std::clamp(arg, 0, 100));
+                break;
+            case TimeQuickAction::StepBrightness: {
+                const int base = (m_brightness >= 0) ? m_brightness : 50;
+                SetBrightness(std::clamp(base + arg, 0, 100));
+                break;
+            }
+            case TimeQuickAction::OpenNotifApp:
+                if (!strArg.empty()) {
+                    OnClick(IslandItem::App, strArg);
+                } else {
+                    TogglePanel(m_notifications, IslandItem::Bell);
+                }
+                break;
+            case TimeQuickAction::DismissNotifApp:
+                if (!strArg.empty()) {
+                    m_notifications.DismissGlanceApp(strArg);
+                    MarkAppRead(strArg);
+                    ClearAppsFromList({strArg}, false);
+                }
+                break;
+            case TimeQuickAction::ClearAllNotifs:
+                m_notifications.ClearAllGlance();
+                break;
+        }
+    }
+
+    void InvokeTimeQuickItem(const TimeQuickItem& it) {
+        if (it.isSettings) {
+            OpenSettingsWindow();
+            return;
+        }
+        if (it.isTray) {
+            ClickTrayIcon(it.key, WM_LBUTTONDOWN);
+            ClickTrayIcon(it.key, WM_LBUTTONUP);
+            return;
+        }
+        if (it.item == IslandItem::Overflow) {
+            UpdateTrayList();
+            TogglePanel(m_trayListPanel, IslandItem::Overflow);
+            return;
+        }
+        OnClick(it.item, it.key);
+    }
+
     void SetupCarousel() {
         m_carouselTab = std::clamp(Wh_GetIntValue(L"i1CarouselTab", 0), 0, MediaPanel::kTabCount - 1);
         m_mediaPanel.SetActiveTab(m_carouselTab, false);
@@ -92788,7 +95857,63 @@ class Island final : public DropTarget::Receiver {
         m_mediaPanel.SetTabChangedCallback([this](int newTab) {
             if (newTab >= 0) m_carouselTab = newTab;
             OnUsagePanelChanged();
+            if (IsDynamicPillItemEnabled(kDpItemActiveTab)) {
+                SyncUnifiedChrome();
+            }
         });
+        m_mediaPanel.SetTimeQuickCallbacks(
+            [this]() { return BuildTimeQuickSnapshot(); },
+            [this](TimeQuickAction act, int arg, const std::wstring& strArg) {
+                HandleTimeQuickAction(act, arg, strArg);
+            },
+            [this](const TimeQuickItem& it) { InvokeTimeQuickItem(it); },
+            [this](const std::wstring& key, UINT msg) { ClickTrayIcon(key, msg); },
+            [this]() { return AnySecondaryPanelOpen(); });
+        m_mediaPanel.SetFreeDragCallbacks(
+            [this]() { return g_settings.islandFreeDrag && !m_bar && m_notch < 0; },
+            [this](double px, double py) {
+                m_placeX = std::clamp(px, 0.0, 1.0);
+                m_placeY = std::clamp(py, 0.0, 1.0);
+                m_placeVelocityX = m_placeVelocityY = 0.0;
+                if (m_mediaPanel.IsOpen()) {
+                    const RECT work = HudWorkArea();
+                    const float margin = std::round(
+                        (float)std::clamp(g_settings.islandDynamicPillMargin,
+                                          kDynamicPillMarginMin,
+                                          kDynamicPillMarginMax) *
+                        m_scale);
+                    const RECT curR = m_mediaPanel.AnchorScreenRect();
+                    const float cardW = (float)std::max<LONG>(1, curR.right - curR.left);
+                    const float cardH = (float)std::max<LONG>(1, curR.bottom - curR.top);
+                    const float roomW = std::max(0.0f, (float)(work.right - work.left) - margin * 2.0f - cardW);
+                    const float roomH = std::max(0.0f, (float)(work.bottom - work.top) - margin * 2.0f - cardH);
+                    const bool atBot = (m_placeY > 0.5);
+                    const LONG cx = work.left + (LONG)std::lround(margin + (float)m_placeX * roomW + cardW * 0.5f);
+                    const LONG ay = atBot
+                                        ? (work.top + (LONG)std::lround(margin + (float)m_placeY * roomH + cardH))
+                                        : (work.top + (LONG)std::lround(margin + (float)m_placeY * roomH));
+                    m_mediaPanel.SetDirection(atBot ? Panel::Direction::Up : Panel::Direction::Down);
+                    m_mediaPanel.MoveTo({cx, ay},
+                                        {(float)(cx - 40), (float)ay,
+                                         (float)(cx + 40), (float)ay + 24.0f});
+                }
+                Render();
+                SyncUnifiedChrome();
+                SyncVerticalOverlayStack(true);
+            },
+            [this](double px, double py) {
+                m_placeX = std::clamp(px, 0.0, 1.0);
+                m_placeY = std::clamp(py, 0.0, 1.0);
+                m_placeVelocityX = m_placeVelocityY = 0.0;
+                SetIslandPlace(SpotPlace() ? m_placeApp : std::wstring(), m_placeX, m_placeY);
+                if (m_mediaPanel.IsOpen()) {
+                    m_mediaPanel.SetDirection(m_placeY > 0.5 ? Panel::Direction::Up : Panel::Direction::Down);
+                    MovePanel(m_mediaPanel, IslandItem::None);
+                }
+                SyncVerticalOverlayStack(true);
+                SyncUnifiedChrome();
+            },
+            [this]() { return HudWorkArea(); });
         m_mediaPanel.SetJumpPanelCallback([this](const std::wstring& key) {
             if (key == L"notes")         OpenListPanel(IslandItem::Notes);
             else if (key == L"tasks")    OpenListPanel(IslandItem::Tasks);
@@ -93245,6 +96370,8 @@ class Island final : public DropTarget::Receiver {
     // The clock's two lines when upright: the time and a short date.
     std::wstring m_clockTime;
     std::wstring m_clockDate;
+    std::wstring m_clockTimeFull;
+    std::wstring m_clockDateFull;
     // Its parts shown (see GlobalClockParts), and, when they change, the
     // text before fading out as the new one fades in, the width following.
     int m_clockParts = -1;
@@ -97726,8 +100853,9 @@ constexpr SliderText kSliderTexts[kIslandSliderCount] = {
      L"grandes"},
     // 8
     {L"Line opacity", L"Opacidade da linha", L"%",
-     L" Line opacity transparent invisible auto-hide "
-     L"Opacidade da linha transparente invisível"},
+     L" Line opacity transparent invisible auto-hide Dynamic Island edge bar "
+     L"tucked hover "
+     L"Opacidade da linha transparente invisível Dynamic Island barra borda"},
     // 9
     {L"Area that brings it back", L"Área que traz de volta", L" px",
      L" Area that brings it back activation hot corner "
@@ -98414,6 +101542,9 @@ std::wstring ControlPanel::SettingDescription(const SettingEntry& entry,
         {SettingKind::Pref, (int)IslandPref::DynamicPillFullscreen,
          L"Keeps Dynamic Island and Island visible over borderless fullscreen apps and games",
          L"Mantém Dynamic Island e Island visíveis sobre apps e jogos em tela cheia sem bordas"},
+        {SettingKind::Pref, (int)IslandPref::DynamicPillFullscreenPopups,
+         L"Allows Dynamic Island popups (track change, volume, brightness, alerts) to appear over borderless fullscreen apps and games",
+         L"Permite que popups da Dynamic Island (troca de música, volume, brilho, alertas) apareçam sobre apps e jogos em tela cheia sem bordas"},
         {SettingKind::OverlayStack, 0,
          L"Reorder vertical overlay items (Island / Popups) with the arrows and set each item's spacing (Extend Island stays anchored to the screen edge)",
          L"Reordene os itens verticais (Island / Popups) com as setas e ajuste o espa\u00E7amento de cada item"},
@@ -98478,10 +101609,12 @@ std::wstring ControlPanel::SettingDescription(const SettingEntry& entry,
          L"Seconds the pill waits after the mouse leaves before it hides",
          L"Segundos que a pílula espera após o mouse sair antes de esconder"},
         {SettingKind::Size, 8,
-         L"How visible the thin line, or Faísca's small pill, is when the "
-         L"pill is hidden",
-         L"Quão visível é a linha fina, ou a pílula pequena da Faísca, quando "
-         L"a pílula está escondida"},
+         L"How visible the thin line, Faísca's small pill, or Dynamic "
+         L"Island's edge bar is when hidden (0 hides only the edge bar; "
+         L"hovering or clicking its spot still opens Island)",
+         L"Quão visível é a linha fina, a pílula pequena da Faísca ou a barra "
+         L"da Dynamic Island na borda quando escondida (0 oculta só a barra "
+         L"da borda; passar o mouse ou clicar no ponto ainda abre a Island)"},
         {SettingKind::Size, 9,
          L"Width of the edge zone where the mouse brings the pill back",
          L"Largura da zona na borda em que o mouse traz a pílula de volta"},
@@ -99944,8 +103077,8 @@ std::wstring ControlPanel::SettingDescription(const SettingEntry& entry,
          L"Choose how the date appears beside the clock on Dynamic Island (time follows Clock and calendar)",
          L"Escolha o formato da data ao lado do relógio na Dynamic Island"},
         {SettingKind::Choice, kChoiceTopBarToggleStyle,
-         L"Choose where the button to toggle Extend Island is placed (detached button, top-right ghost icon, or right rail)",
-         L"Escolha onde fica o botão do Extend Island (botão externo, ícone discreto no topo direito ou trilho lateral)"},
+         L"Choose how Extend Island is accessed: detached button, top-right ghost icon, right rail, or embedded inside the Time & Quick Panel tab",
+         L"Escolha como acessar o Extend Island: bot\u00E3o externo, \u00EDcone fantasma, trilho direito ou embutido na aba Hora e Painel R\u00E1pido"},
         {SettingKind::Choice, kChoiceQuickStripGrid,
          L"Choose how many columns and rows QuickStrip shows per page",
          L"Escolha quantas colunas e linhas o QuickStrip exibe por página"},
@@ -101427,7 +104560,6 @@ void ControlPanel::LayoutSettings() {
             {(int)SettingKind::Shortcut, 1, kSectionHide},
             {(int)SettingKind::Label, 0, kSectionColors},
             {(int)SettingKind::Theme, 0, kSectionColors},
-            {(int)SettingKind::Choice, kChoiceSharedThemeSync, kSectionColors},
             {(int)SettingKind::Choice, kChoiceViceColors, kSectionColors},
             {(int)SettingKind::Pref, (int)IslandPref::ViceFlow, kSectionColors},
             {(int)SettingKind::Pref, (int)IslandPref::ViceBlack,
@@ -101704,15 +104836,7 @@ void ControlPanel::LayoutSettings() {
             {(int)SettingKind::Pref, (int)IslandPref::MediaCoverWheel,
              kSectionMedia},
             {(int)SettingKind::Pref, (int)IslandPref::VlcTitle, kSectionMedia},
-            {(int)SettingKind::Choice, kChoiceMediaStyle, kSectionMedia},
             {(int)SettingKind::Pref, (int)IslandPref::MediaTotalTime,
-             kSectionMedia},
-            {(int)SettingKind::Pref, (int)IslandPref::MediaTimesAlways,
-             kSectionMedia},
-            {(int)SettingKind::Size, kSliderMediaPanel, kSectionMedia},
-            {(int)SettingKind::Pref, (int)IslandPref::MediaPanelVolume,
-             kSectionMedia},
-            {(int)SettingKind::Pref, (int)IslandPref::MediaPanelPillSwitches,
              kSectionMedia},
             {(int)SettingKind::Pref, (int)IslandPref::Visualizer,
              kSectionMedia},
@@ -101914,6 +105038,8 @@ void ControlPanel::LayoutSettings() {
             {(int)SettingKind::Size, kSliderDynamicPillHideTimeout,
              kSectionDefaultPanel},
             {(int)SettingKind::Pref, (int)IslandPref::DynamicPillFullscreen,
+             kSectionDefaultPanel},
+            {(int)SettingKind::Pref, (int)IslandPref::DynamicPillFullscreenPopups,
              kSectionDefaultPanel},
             {(int)SettingKind::Pref, (int)IslandPref::DefaultPanelStayOpen,
              kSectionDefaultPanel},
@@ -106112,11 +109238,16 @@ std::wstring ControlPanel::DisabledReason(int index) {
             case kChoiceFillStyle:
                 return Tr(L"Needs a fill on (downloads or charging)");
             case kChoiceCollapsedPillMode:
-            case kChoiceCollapsedPillPos:
             case kChoiceDynamicPillDateFormat:
                 return !g_settings.islandDefaultPanel
                            ? needs(IslandPref::DefaultPanel)
                            : needs(IslandPref::CollapsedPill);
+            case kChoiceCollapsedPillPos:
+                return !g_settings.islandDefaultPanel
+                           ? needs(IslandPref::DefaultPanel)
+                       : !g_settings.islandCollapsedPill
+                           ? needs(IslandPref::CollapsedPill)
+                           : offWhile(IslandPref::FreeDrag);
             case kChoiceCollapsedPillExpand:
                 return !g_settings.islandDefaultPanel
                            ? needs(IslandPref::DefaultPanel)
@@ -106218,6 +109349,8 @@ std::wstring ControlPanel::DisabledReason(int index) {
             return !g_settings.islandDefaultPanel
                        ? needs(IslandPref::DefaultPanel)
                        : needs(IslandPref::CollapsedPill);
+        case IslandPref::DynamicPillFullscreenPopups:
+            return needs(IslandPref::DefaultPanel);
         case IslandPref::BatteryInside:
             return !GetIslandPref(IslandPref::Battery)
                        ? needs(IslandPref::Battery)
@@ -106448,11 +109581,16 @@ ControlPanel::SettingTarget ControlPanel::DisabledTarget(int index) {
             case kChoiceMediaStyle:
                 return pref(IslandPref::Media);
             case kChoiceCollapsedPillMode:
-            case kChoiceCollapsedPillPos:
             case kChoiceDynamicPillDateFormat:
                 return !g_settings.islandDefaultPanel
                            ? pref(IslandPref::DefaultPanel)
                            : pref(IslandPref::CollapsedPill);
+            case kChoiceCollapsedPillPos:
+                return !g_settings.islandDefaultPanel
+                           ? pref(IslandPref::DefaultPanel)
+                       : !g_settings.islandCollapsedPill
+                           ? pref(IslandPref::CollapsedPill)
+                           : pref(IslandPref::FreeDrag);
             case kChoiceCollapsedPillExpand:
                 return !g_settings.islandDefaultPanel
                            ? pref(IslandPref::DefaultPanel)
@@ -106542,6 +109680,8 @@ ControlPanel::SettingTarget ControlPanel::DisabledTarget(int index) {
             return !g_settings.islandDefaultPanel
                        ? pref(IslandPref::DefaultPanel)
                        : pref(IslandPref::CollapsedPill);
+        case IslandPref::DynamicPillFullscreenPopups:
+            return pref(IslandPref::DefaultPanel);
         case IslandPref::FollowMouse:
             return GetIslandPref(IslandPref::AllMonitors)
                        ? SettingTarget{SettingKind::Monitors, 0}
@@ -117305,6 +120445,29 @@ void NotificationPanel::RemoveFromCenter(const std::vector<Notification>& gone) 
     }
 }
 
+bool NotificationPanel::OnOtherButton(UINT msg, POINT pt) {
+    if (msg != WM_RBUTTONUP) {
+        return false;
+    }
+    const Hit hit = HitTest(pt);
+    if (hit.index < 0 || hit.index >= (int)m_notifications.size()) {
+        return false;
+    }
+    switch (hit.part) {
+        case Part::Card:
+        case Part::Dismiss:
+        case Part::ReplyButton:
+        case Part::CardCode:
+        case Part::CardAction:
+        case Part::StackToggle:
+            RemoveWithStack(m_notifications[hit.index].id, 1);
+            m_hover = {};
+            return true;
+        default:
+            return false;
+    }
+}
+
 void NotificationPanel::Remove(long long id,
                                int direction,
                                double delay,
@@ -117344,6 +120507,134 @@ void NotificationPanel::Remove(long long id,
     if (g_island && !appId.empty() && !othersLeft) {
         ForEachIsland(
             [&](Island& island) { island.ClearAppsFromList({appId}, false); });
+    }
+    ++s_glanceSerial;
+}
+
+std::vector<NotificationPanel::GlanceItem> NotificationPanel::GlanceItems(
+    int maxCount,
+    bool forceReload) {
+    const double now = NowSeconds();
+    if (!IsOpen() &&
+        (forceReload || m_glanceLoadedSerial != s_glanceSerial ||
+         (now - m_glanceLoadedAt) > 3.5)) {
+        Load();
+        m_glanceLoadedSerial = s_glanceSerial;
+        m_glanceLoadedAt = now;
+    }
+    std::vector<GlanceItem> out;
+    out.reserve((size_t)std::max(0, maxCount));
+    for (const auto& n : m_notifications) {
+        if ((int)out.size() >= maxCount) break;
+        if (std::find(m_dismissed.begin(), m_dismissed.end(), n.id) !=
+            m_dismissed.end()) {
+            continue;
+        }
+        GlanceItem g;
+        g.id = n.id;
+        g.appId = n.appId;
+        g.appName = AppDisplayName(n.appId);
+        g.title = n.title;
+        g.text = n.text;
+        out.push_back(std::move(g));
+    }
+    return out;
+}
+
+bool NotificationPanel::OpenGlanceItem(long long id) {
+    if (m_notifications.empty()) Load();
+    for (const auto& n : m_notifications) {
+        if (n.id != id) continue;
+        const Notification copy = n;
+        if (OpenNotification(copy.appId, copy.kept ? ToastReply{} : copy.reply)) {
+            if (g_island) {
+                Island::MarkAppRead(copy.appId);
+            }
+            ClearApp(copy.appId);
+            if (!IsOpen()) {
+                std::erase_if(m_notifications, [&](const Notification& x) {
+                    return SameNotificationApp(x.appId, copy.appId);
+                });
+                m_motions.clear();
+            }
+            ++s_glanceSerial;
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+void NotificationPanel::DismissGlanceItem(long long id) {
+    LoadCleared();
+    if (!m_clearedLoaded || id <= 0) return;
+    if (m_notifications.empty()) Load();
+    Remove(id, 1);
+    if (!IsOpen()) {
+        std::erase_if(m_notifications,
+                      [&](const Notification& x) { return x.id == id; });
+        m_motions.clear();
+    }
+    ++s_glanceSerial;
+}
+
+void NotificationPanel::DismissGlanceApp(const std::wstring& appId) {
+    if (appId.empty()) return;
+    LoadCleared();
+    if (m_notifications.empty()) Load();
+    std::vector<Notification> gone;
+    for (const auto& n : m_notifications) {
+        if (SameNotificationApp(n.appId, appId)) {
+            gone.push_back(n);
+            if (const std::wstring key = DismissKey(n); !key.empty()) {
+                m_dismissedTexts.push_back(key);
+            }
+        }
+    }
+    if (!gone.empty()) {
+        RemoveFromCenter(gone);
+    }
+    ClearApp(appId);
+    if (!IsOpen()) {
+        std::erase_if(m_notifications, [&](const Notification& x) {
+            return SameNotificationApp(x.appId, appId);
+        });
+        m_motions.clear();
+    }
+    if (g_island) {
+        ForEachIsland([&](Island& island) {
+            island.ClearAppsFromList({appId}, false);
+        });
+    }
+    ++s_glanceSerial;
+}
+
+void NotificationPanel::ClearAllGlance() {
+    LoadCleared();
+    if (!m_notifications.empty()) {
+        RemoveFromCenter(m_notifications);
+    }
+    FILETIME now{};
+    GetSystemTimeAsFileTime(&now);
+    m_clearedUntil = std::max(
+        m_clearedUntil,
+        (long long)(((ULONGLONG)now.dwHighDateTime << 32) | now.dwLowDateTime));
+    for (const auto& n : m_notifications) {
+        m_clearedUntil = std::max(m_clearedUntil, n.arrival);
+    }
+    m_dismissed.clear();
+    SaveCleared();
+    m_notifications.clear();
+    m_motions.clear();
+    if (g_island) {
+        ForEachIsland([&](Island& island) {
+            island.ClearAppsFromList({}, true);
+        });
+    }
+    ++s_glanceSerial;
+    if (IsOpen()) {
+        Layout();
+        Render();
     }
 }
 
@@ -117536,6 +120827,7 @@ bool NotificationPanel::OnMouseUp(POINT pt) {
             }
             m_dismissed.clear();
             SaveCleared();
+            ++s_glanceSerial;
             if (g_island) {
                 ForEachIsland([&](Island& island) {
                     island.ClearAppsFromList({}, true);
@@ -118237,8 +121529,10 @@ constexpr PrefField kPrefFields[] = {
      0, 4, 0},
     {IslandPref::DynamicPillFullscreen, &IslandSettings::islandDynamicPillFullscreen,
      0},
+    {IslandPref::DynamicPillFullscreenPopups, &IslandSettings::islandDynamicPillFullscreenPopups,
+     0},
     {IslandPref::TopBarToggleStyle, &IslandSettings::islandTopBarToggleStyle,
-     0, 2, 0},
+     0, 3, 0},
     {IslandPref::DynamicPillHideTimeout, &IslandSettings::islandDynamicPillHideTimeout,
      kDynamicPillHideTimeoutDefault, kDynamicPillHideTimeoutMax, kDynamicPillHideTimeoutMin},
 };
@@ -118639,7 +121933,21 @@ void SetIslandPref(IslandPref pref, int value) {
         case IslandPref::CollapseDelay:
         case IslandPref::DynamicPillDateFormat:
         case IslandPref::DynamicPillFullscreen:
+        case IslandPref::DynamicPillFullscreenPopups:
         case IslandPref::TopBarToggleStyle:
+            PutIslandPref(pref, value);
+            if (pref == IslandPref::TopBarToggleStyle && value == 3 &&
+                !g_applyingProfile) {
+                if (!IsCarouselTabEnabled(MediaPanel::kTabTimeQuick)) {
+                    ToggleCarouselTab(MediaPanel::kTabTimeQuick);
+                }
+                Wh_SetIntValue(L"topIslandBarOpen", 0);
+            }
+            if (g_island) {
+                ForEachIsland(&Island::OnCollapsedPillSettingChanged);
+            }
+            break;
+        case IslandPref::FreeDrag:
         case IslandPref::DynamicPillHideTimeout:
             PutIslandPref(pref, value);
             if (g_island) {
@@ -118812,10 +122120,10 @@ std::wstring CaptureProfile(
     data += L"ssharedThemeId=" +
             EscapeProfileText(SharedTheme::Id(SharedTheme::Choice())) + L"\n";
     number(L"islandCarouselMask", g_carouselTabMask & kCarouselAllMask);
-    number(L"islandCarouselVer", 2);
+    number(L"islandCarouselVer", 3);
     EnsureDynamicPillItemsLoaded();
     number(L"islandDpItemMask", g_dpItemMask & kDpAllMask);
-    number(L"islandDpItemVer", 1);
+    number(L"islandDpItemVer", 2);
     number(L"islandOverlayStackVer", 1);
     number(L"topIslandBarOpen", Wh_GetIntValue(L"topIslandBarOpen", 0));
     number(L"unifiedIslandPinned", Wh_GetIntValue(L"unifiedIslandPinned", 0));
@@ -118828,6 +122136,24 @@ std::wstring CaptureProfile(
         if (texts) {
             if (const auto it = texts->find(text.name); it != texts->end()) {
                 kept = it->second;
+            }
+        } else if (wcscmp(text.name, L"islandCarouselOrder") == 0 &&
+                   kept.size() < (size_t)kCarouselTabs) {
+            kept.clear();
+            for (int i = 0; i < kCarouselTabs; ++i) {
+                kept.push_back((WCHAR)(L'0' + g_carouselTabOrder[i]));
+            }
+        } else if (wcscmp(text.name, L"islandDpItemOrder") == 0 &&
+                   kept.size() < (size_t)kDynamicPillItems) {
+            kept.clear();
+            for (int i = 0; i < kDynamicPillItems; ++i) {
+                kept.push_back((WCHAR)(L'0' + g_dpItemOrder[i]));
+            }
+        } else if (wcscmp(text.name, L"islandOverlayStackOrder") == 0 &&
+                   kept.size() < (size_t)kOverlayStackSlots) {
+            kept.clear();
+            for (int i = 0; i < kOverlayStackSlots; ++i) {
+                kept.push_back((WCHAR)(L'0' + g_overlayStackOrder[i]));
             }
         }
         data += L"s" + std::wstring(text.name) + L"=" +
@@ -119347,7 +122673,7 @@ constexpr BackupValue kBackupValues[] = {
     {L"petMusicApps", kLyricsAppsRoom, 0, true},
     {L"commands", 1024 * 1024, 0, true},
     {L"autoProfiles", 8192},
-    {L"islandQuickStripSlots", 8192},
+    {L"i1CarouselTab", 0, 0},
     {L"calendarHidePastAfter", 0, 0},
     {kPetSinceKey, 0, 0},       {kPetRecordsKey, 4096},
 };
@@ -119516,7 +122842,8 @@ void ResetIslandSettings() {
                         L"islandCarouselMask", L"islandCarouselVer",
                         L"islandDpItemMask", L"islandDpItemVer",
                         L"islandOverlayStackVer", L"islandOverlayStackOrder",
-                        L"topIslandBarOpen", L"unifiedIslandPinned"}) {
+                        L"topIslandBarOpen", L"unifiedIslandPinned",
+                        L"i1CarouselTab"}) {
         Wh_DeleteValue(name);
     }
     g_dpItemsLoaded = false;
@@ -120778,6 +124105,14 @@ void Island::OnPlacesChanged() {
         SetMinimized(false);
     }
     SetAppBarPosition();
+    if (m_main && UnifiedIslandMode()) {
+        SyncUnifiedChrome();
+        if (m_mediaPanel.IsOpen() && g_settings.islandFreeDrag && !m_bar && m_notch < 0) {
+            m_mediaPanel.SetDirection(m_placeY > 0.5 ? Panel::Direction::Up : Panel::Direction::Down);
+            MovePanel(m_mediaPanel, IslandItem::None);
+        }
+        SyncVerticalOverlayStack(true);
+    }
     StartAnimating();
 }
 
@@ -121024,8 +124359,11 @@ void Island::OnForegroundChanged(const ForegroundInfo& front) {
     const bool allowOverFs =
         g_settings.islandOverFullscreen ||
         (CollapsedPillActive() && g_settings.islandDynamicPillFullscreen);
-    if (allowOverFs && m_visible) {
-        if (m_hwnd && g_settings.islandOverFullscreen) {
+    const bool allowPopupOverFs =
+        g_settings.islandDynamicPillFullscreenPopups &&
+        m_dynamicPill.IsPopupActive();
+    if ((allowOverFs && m_visible) || allowPopupOverFs) {
+        if (m_hwnd && g_settings.islandOverFullscreen && m_visible) {
             SetWindowPos(m_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
@@ -121338,7 +124676,9 @@ void Island::UpdateUsageWatch() {
             gpu = true;
         }
         if (g_settings.islandCollapsedPill &&
-            IsDynamicPillItemEnabled(kDpItemSystem) &&
+            (IsDynamicPillItemEnabled(kDpItemSystem) ||
+             (IsDynamicPillItemEnabled(kDpItemActiveTab) &&
+              island.m_carouselTab == MediaPanel::kTabHardware)) &&
             !island.m_bar && island.m_main) {
             wanted = true;
         }
@@ -122476,7 +125816,8 @@ void Island::OnUpdates() {
 bool Island::WeatherWanted() const {
     // (An app's own icons can't turn it on: see OnlineGroupAllowed.)
     return g_settings.islandWeather ||
-           (m_main && CollapsedPillActive() && IsDynamicPillItemEnabled(kDpItemWeather));
+           (m_main && CollapsedPillActive() && IsDynamicPillItemEnabled(kDpItemWeather)) ||
+           (m_main && IsCarouselTabEnabled(MediaPanel::kTabTimeQuick));
 }
 
 bool Island::AnyWeatherWanted() const {
@@ -124251,6 +127592,8 @@ void Island::UpdateClock() {
         }
     }
     const std::wstring before = m_clock;
+    m_clockDateFull = date;
+    m_clockTimeFull = time;
     m_clock = date[0] && !time.empty() ? std::wstring(date) + L"  " + time
               : date[0]                ? std::wstring(date)
                                        : time;
@@ -125626,8 +128969,8 @@ void Island::ShareBrightness(HMONITOR screen, int level) {
 }
 
 // (Changed elsewhere meanwhile, like with the keyboard's keys.)
-void Island::ReadBrightnessSoon() {
-    if (!g_settings.islandBrightness || m_brightnessJob->running ||
+void Island::ReadBrightnessSoon(bool force) {
+    if ((!force && !g_settings.islandBrightness) || m_brightnessJob->running ||
         NowSeconds() - m_brightnessReadAt < 10) {
         return;
     }
@@ -134357,7 +137700,16 @@ void Island::AnimationFrame() {
     }
     // Out of the dot (bouncing a little), or back into it.
     const bool appearing = m_visible && !m_notchGone && !TopBarSuppressed();
-    if (appearing && m_away) {
+    if (!appearing && UnifiedIslandMode() &&
+        g_settings.islandTopBarToggleStyle == 3 &&
+        !m_bannerWanted && m_bannerAmount <= 0.01) {
+        if (!m_away || m_appear > 0.0) {
+            m_appear = 0;
+            m_appearVelocity = 0;
+            m_away = true;
+            Render(true);
+        }
+    } else if (appearing && m_away) {
         m_away = false;
         if (!m_shownOnce && m_hwnd) {
             m_shownOnce = true;
@@ -134904,7 +138256,7 @@ void Island::SetMinimized(bool minimized, bool keep) {
         CloseAllPanels();
         // Unified Island with pill OFF: wake the single thin edge activation
         // strip so the user can hover/click it to bring the Island back.
-        if (UnifiedIslandMode() && m_visible) {
+        if (UnifiedIslandMode() && m_visible && !TopBarSuppressed()) {
             m_away = false;
             if (!m_shownOnce && m_hwnd) {
                 m_shownOnce = true;
@@ -135278,11 +138630,13 @@ void Island::CheckShown() {
         // Hidden once it has closed into the dot and faded (see
         // AnimationFrame).
         if (show) {
-            m_away = false;
-            // Shown once, still fully transparent; never hidden again.
-            if (!m_shownOnce) {
-                m_shownOnce = true;
-                ShowWindow(m_hwnd, SW_SHOWNOACTIVATE);
+            if (!TopBarSuppressed()) {
+                m_away = false;
+                // Shown once, still fully transparent; never hidden again.
+                if (!m_shownOnce) {
+                    m_shownOnce = true;
+                    ShowWindow(m_hwnd, SW_SHOWNOACTIVATE);
+                }
             }
             // The notices that waited for it (see ShowToasts).
             if (!m_bannerWanted && !m_waitingToasts.empty()) {
@@ -135305,6 +138659,9 @@ void Island::CheckShown() {
         } else {
             CloseAllPanels();
             EndTakeover();
+            if (m_main && !AllowDynamicPillPopupNow()) {
+                m_dynamicPill.ClearPopup();
+            }
         }
         StartAnimating();
     }
@@ -138167,7 +141524,7 @@ void Island::ShowSongNotice() {
     m_songWaiting = false;
     const MediaState& state = m_mediaState;
     if (!state.present || !state.playing || m_bannerWanted ||
-        !m_waitingToasts.empty() || !m_visible || AnyPanelOpen() ||
+        !m_waitingToasts.empty() || AnyPanelOpen() ||
         IsIslandQuiet()) {
         return;
     }
@@ -138179,11 +141536,15 @@ void Island::ShowSongNotice() {
         return;
     }
     if (UnifiedIslandMode() || DynamicPillTakesPopup()) {
+        if (!AllowDynamicPillPopupNow()) return;
         PrepareDynamicPillForPopup();
         m_dynamicPill.ShowTrackChange(state.title, state.artist, state.appId,
                                       state.thumbnail, state.thumbnailSerial,
                                       false, HudDurationSec());
         StartAnimating();
+        return;
+    }
+    if (!m_visible) {
         return;
     }
     IslandToast toast;
@@ -142302,6 +145663,22 @@ bool Island::PanelPlace(IslandItem item,
              : (float)std::clamp(g_settings.islandDefaultPanelGap,
                                  kDefaultPanelGapMin, kDefaultPanelGapMax)) *
         m_scale;
+    if (m_openingBeneathMedia && m_mediaPanel.IsOpen()) {
+        const RECT card = m_mediaPanel.AnchorScreenRect();
+        if (card.right > card.left && card.bottom > card.top) {
+            const ClusterStackLayout layout = ComputeClusterStackLayout();
+            const bool stackUp = layout.anchor.stackUp;
+            const LONG cx = (card.left + card.right) / 2;
+            const LONG ay = layout.secondaryPanelAnchorY;
+            *anchor = {cx, ay};
+            *source = {(float)card.left, (float)card.top,
+                       (float)card.right, (float)card.bottom};
+            *direction = stackUp ? Panel::Direction::Up : Panel::Direction::Down;
+            *fromPill = true;
+            *behind = false;
+            return true;
+        }
+    }
     if (m_vertical) {
         // Upright on a side: beside the pill, towards the middle of the
         // screen, on its own (the shape that grows out of the pill is made
@@ -142330,42 +145707,34 @@ bool Island::PanelPlace(IslandItem item,
     }
     if (!m_bar) {
         if (UnifiedIslandMode() && item == IslandItem::None) {
-            const RECT work = HudWorkArea();
-            if (CollapsedPillActive() &&
-                (!TopBarEffectivelyOpen() || m_dynamicPill.IsAtBottom())) {
-                const bool bottom = m_dynamicPill.IsAtBottom();
-                const POINT pAnchor = m_dynamicPill.AnchorCenterForExpanded(m_scale);
-                RECT src = m_dynamicPill.RestPillScreenRect();
+            const ClusterStackLayout layout = ComputeClusterStackLayout();
+            const bool stackUp = layout.anchor.stackUp;
+            const LONG cx = layout.anchor.cx;
+            const LONG ay = layout.mediaPanelAnchorY;
+            if (!layout.anchor.topBarShown) {
+                RECT src = CollapsedPillActive()
+                               ? m_dynamicPill.RestPillScreenRect()
+                               : RECT{};
                 if (src.right <= src.left || src.bottom <= src.top) {
                     const LONG hw = (LONG)std::round(64.0f * m_scale);
-                    const LONG hh = (LONG)std::round(36.0f * m_scale);
-                    src = {pAnchor.x - hw, bottom ? pAnchor.y - hh : pAnchor.y,
-                           pAnchor.x + hw, bottom ? pAnchor.y : pAnchor.y + hh};
+                    const LONG hh = (LONG)std::round(32.0f * m_scale);
+                    src = {cx - hw, stackUp ? (ay - hh) : ay,
+                           cx + hw, stackUp ? ay : (ay + hh)};
                 }
-                *anchor = pAnchor;
-                *source = {(float)src.left, (float)src.top, (float)src.right, (float)src.bottom};
-                *direction = bottom ? Panel::Direction::Up : Panel::Direction::Down;
+                *anchor = {cx, ay};
+                *source = {(float)src.left, (float)src.top,
+                           (float)src.right, (float)src.bottom};
+                *direction = stackUp ? Panel::Direction::Up : Panel::Direction::Down;
                 *fromPill = true;
                 *behind = false;
                 return true;
             }
-            if (!TopBarEffectivelyOpen()) {
-                const LONG cx = (work.right > work.left)
-                                    ? ((work.left + work.right) / 2)
-                                    : (m_position.x + (LONG)((m_pill.left + m_pill.right) * 0.5f));
-                const int marginPx = std::clamp(g_settings.islandDynamicPillMargin,
-                                                kDynamicPillMarginMin, kDynamicPillMarginMax);
-                const LONG topY = (work.bottom > work.top ? work.top : 0) +
-                                  (LONG)std::lround((float)marginPx * m_scale);
-                const float hw = std::round(70.0f * m_scale);
-                const float hh = std::round(28.0f * m_scale);
-                *anchor = {cx, topY};
-                *source = {(float)cx - hw, (float)topY, (float)cx + hw, (float)topY + hh};
-                *direction = Panel::Direction::Down;
-                *fromPill = true;
-                *behind = false;
-                return true;
-            }
+            *anchor = {cx, ay};
+            *source = pill;
+            *direction = stackUp ? Panel::Direction::Up : Panel::Direction::Down;
+            *fromPill = true;
+            *behind = !CollapsedPillActive();
+            return true;
         }
         // Under the pill, under the item clicked (its middle for the
         // settings), coming out from behind it.
@@ -142461,14 +145830,23 @@ void Island::TogglePanel(Panel& panel,
         m_bannerKeepMissed = false;
         bannerLeft = m_bannerAmount;
         m_bannerAmount = 0;
+        if (TopBarSuppressed()) {
+            m_appear = 0;
+            m_appearVelocity = 0;
+            m_away = true;
+        }
         Render(true);
     }
+    const bool keepMediaOpen =
+        (&panel != &m_mediaPanel) && m_mediaPanel.IsOpen() &&
+        (g_settings.islandTopBarToggleStyle == 3 ||
+         m_mediaPanel.ActiveTab() == MediaPanel::kTabTimeQuick);
     for (Panel* other : Panels()) {
-        if (other != &panel) {
+        if (other != &panel && !(keepMediaOpen && other == &m_mediaPanel)) {
             other->Close();
         }
     }
-    if (&panel != m_defaultPanel) {
+    if (&panel != m_defaultPanel && !keepMediaOpen) {
         m_defaultPanel = nullptr;
         m_defaultPanelAuto = false;
     }
@@ -142479,17 +145857,29 @@ void Island::TogglePanel(Panel& panel,
     bool behind;
     if (panel.IsOpen()) {
         panel.Close();
-    } else if (PanelPlace(item, key, &anchor, &source, &direction, &fromPill,
-                          &behind,
-                          &panel == &m_mediaPanel
-                              ? (float)g_settings.islandDefaultPanelGap
-                              : -1.0f)) {
-        panel.SetDirection(direction);
-        panel.Open(anchor, PanelScaleFor(panel), source, fromPill, behind);
+    } else {
+        m_openingBeneathMedia = keepMediaOpen;
+        const bool placed = PanelPlace(
+            item, key, &anchor, &source, &direction, &fromPill, &behind,
+            &panel == &m_mediaPanel
+                ? (float)g_settings.islandDefaultPanelGap
+                : -1.0f);
+        m_openingBeneathMedia = false;
+        if (placed) {
+            panel.SetDirection(direction);
+            panel.Open(anchor, PanelScaleFor(panel), source, fromPill, behind);
+        }
     }
     if (bannerLeft > 0) {
         m_bannerAmount = bannerLeft;
         Render(true);
+    }
+    if (keepMediaOpen) {
+        SyncVerticalOverlayStack(true);
+        if (m_mediaPanel.IsOpen() &&
+            m_mediaPanel.ActiveTab() == MediaPanel::kTabTimeQuick) {
+            m_mediaPanel.Render();
+        }
     }
     StartAnimating();
 }
@@ -142502,11 +145892,19 @@ void Island::MovePanel(Panel& panel,
     Panel::Direction direction;
     bool fromPill;
     bool behind;
-    if (panel.IsOpen() &&
-        PanelPlace(item, key, &anchor, &source, &direction, &fromPill, &behind,
-                   &panel == &m_mediaPanel
-                       ? (float)g_settings.islandDefaultPanelGap
-                       : -1.0f)) {
+    const bool keepMediaOpen =
+        (&panel != &m_mediaPanel) && m_mediaPanel.IsOpen() &&
+        (g_settings.islandTopBarToggleStyle == 3 ||
+         m_mediaPanel.ActiveTab() == MediaPanel::kTabTimeQuick);
+    m_openingBeneathMedia = keepMediaOpen;
+    const bool placed = panel.IsOpen() &&
+                        PanelPlace(item, key, &anchor, &source, &direction,
+                                   &fromPill, &behind,
+                                   &panel == &m_mediaPanel
+                                       ? (float)g_settings.islandDefaultPanelGap
+                                       : -1.0f);
+    m_openingBeneathMedia = false;
+    if (placed) {
         panel.MoveTo(anchor, source);
     }
 }
@@ -144414,11 +147812,13 @@ LRESULT Island::HandleMessage(HWND hWnd, UINT msg, WPARAM wParam,
                             loading = snap.artLoading;
                         }
                         // All popups route exclusively through DynamicIslandPill (#1).
-                        PrepareDynamicPillForPopup();
-                        m_dynamicPill.ShowTrackChange(
-                            payload->title, payload->artist, payload->sourceAumid,
-                            tb, serial, loading, HudDurationSec());
-                        StartAnimating();
+                        if (AllowDynamicPillPopupNow()) {
+                            PrepareDynamicPillForPopup();
+                            m_dynamicPill.ShowTrackChange(
+                                payload->title, payload->artist, payload->sourceAumid,
+                                tb, serial, loading, HudDurationSec());
+                            StartAnimating();
+                        }
                     }
                     break;
                 }
@@ -144659,6 +148059,9 @@ LRESULT Island::HandleMessage(HWND hWnd, UINT msg, WPARAM wParam,
                     }
                     m_placeVelocityX = m_placeVelocityY = 0;
                     Render();
+                    if (m_main && UnifiedIslandMode()) {
+                        SyncUnifiedChrome();
+                    }
                     return 0;
                 }
             }
@@ -145478,7 +148881,9 @@ void UpdateAutoHide() {
     }
     g_turnedAutoHideOn = g_turnedAutoHideOn ||
         GetUserIntValue(L"turnedAutoHideOn", 0) != 0;
-    if (g_settings.autoHide && !g_unloading) {
+    const bool wantAutoHide =
+        (g_settings.autoHide || IsDockOverlay()) && !g_unloading;
+    if (wantAutoHide) {
         SetUserIntValue(L"explorerPartPid", (int)GetCurrentProcessId());
         APPBARDATA data{sizeof(data)};
         data.hWnd = FindCurrentProcessTaskbarWnd();
@@ -145929,6 +149334,8 @@ void LoadSettings() {
             ? decltype(g_settings.taskbarMode)::WindowsApps
         : wcscmp(taskbarMode, L"windowsTransparent") == 0
             ? decltype(g_settings.taskbarMode)::WindowsTransparent
+        : wcscmp(taskbarMode, L"dockOverlay") == 0
+            ? decltype(g_settings.taskbarMode)::DockOverlay
         : wcscmp(taskbarMode, L"dock") == 0
             ? decltype(g_settings.taskbarMode)::Dock
             : decltype(g_settings.taskbarMode)::Windows;
@@ -145939,7 +149346,9 @@ void LoadSettings() {
     // SlidesItself).
     g_taskbarAtBottom = IsTaskbarAtBottom();
     if (!g_taskbarAtBottom &&
-        g_settings.taskbarMode == decltype(g_settings.taskbarMode)::Dock) {
+        (g_settings.taskbarMode == decltype(g_settings.taskbarMode)::Dock ||
+         g_settings.taskbarMode ==
+             decltype(g_settings.taskbarMode)::DockOverlay)) {
         IslandLog(L"The taskbar isn't at the bottom: leaving it as it is");
         g_settings.taskbarMode = decltype(g_settings.taskbarMode)::Windows;
     }
@@ -145971,6 +149380,8 @@ void LoadSettings() {
     }
     g_settings.revealHeight =
         std::clamp(Wh_GetIntSetting(L"hiding.revealHeight"), 0, 120);
+    g_settings.approachReveal =
+        Wh_GetIntSetting(L"hiding.approachReveal") != 0;
     g_settings.fullscreenGuard = Wh_GetIntSetting(L"hiding.fullscreenGuard") != 0;
     g_settings.hideTray = Wh_GetIntSetting(L"dock.hideTray") != 0;
     g_settings.dockHideStart = Wh_GetIntSetting(L"dock.hideStart") != 0;
@@ -146080,6 +149491,15 @@ void LoadSettings() {
                                : wcscmp(attentionMode, L"none") == 0
                                    ? AttentionMode::None
                                    : AttentionMode::Icon;
+    const auto attentionPosition =
+        WindhawkUtils::StringSetting::make(L"dock.attentionPosition");
+    g_settings.attentionPosition = wcscmp(attentionPosition, L"center") == 0
+                                       ? AttentionPosition::Center
+                                       : AttentionPosition::App;
+    g_settings.edgeColorStrip =
+        Wh_GetIntSetting(L"dock.edgeColorStrip") != 0;
+    g_settings.edgeColorStripHeight =
+        std::clamp(Wh_GetIntSetting(L"dock.edgeColorStripHeight"), 2, 12);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -146264,6 +149684,7 @@ void ExplorerModSettingsChanged() {
     ApplySettings();
     SubclassTaskbars();
     UpdateAutoHide();
+    RefreshDockRoom();
     // The bottom edge is only watched for the dock.
     StopEdgeWatch();
     StartEdgeWatch();
@@ -146520,6 +149941,27 @@ BOOL WhTool_ModInit() {
     g_firstInstall = FirstInstall();
     CheckDdcCrash();
     LoadSettings();
+    // One-time non-destructive migrations from retired legacy Island settings:
+    // 1) YAML I2_Modules.MediaPopupMinDurationSec -> islandTrackMinDuration
+    if (Wh_GetIntValue(L"islandTrackMinDurMigrated", 0) == 0) {
+        const int legacyMinDur = Wh_GetIntSetting(L"I2_Modules.MediaPopupMinDurationSec");
+        if (legacyMinDur > 0 && legacyMinDur != kTrackMinDurDefault &&
+            g_settings.islandTrackMinDuration == kTrackMinDurDefault) {
+            g_settings.islandTrackMinDuration =
+                std::clamp(legacyMinDur, kTrackMinDurMin, kTrackMinDurMax);
+            Wh_SetIntValue(L"islandTrackMinDuration", g_settings.islandTrackMinDuration);
+        }
+        Wh_SetIntValue(L"islandTrackMinDurMigrated", 1);
+    }
+    // 2) Retired islandMediaPanelSize -> unified islandDefaultPanelSize
+    if (Wh_GetIntValue(L"islandMediaSizeMigrated", 0) == 0) {
+        const int legacyMediaSz = g_settings.islandMediaPanelSize;
+        if (legacyMediaSz != 100 && g_settings.islandDefaultPanelSize == 100) {
+            g_settings.islandDefaultPanelSize = std::clamp(legacyMediaSz, 75, 135);
+            Wh_SetIntValue(L"islandDefaultPanelSize", g_settings.islandDefaultPanelSize);
+        }
+        Wh_SetIntValue(L"islandMediaSizeMigrated", 1);
+    }
     g_turnedDndOn = GetUserIntValue(L"turnedDndOn", 0) != 0;
     RestoreLeftoverDnd();
     // (Levels left at 0 by a process that ended without its uninit.)
